@@ -237,6 +237,15 @@ Reading and writing RESP, the per-connection loop, the loading state, connection
 
 **Rules and history:** [ADR-0029](adr/0029-separate-the-read-lane-from-the-write-lane.md), [BUG-0184](bugs/0184-an-error-reply-could-carry-a-raw-newline-and-hang-the-client.md), [security.md](security.md)
 
+**Swept so far (2026-11-13), by reading.**
+
+- **Malformed and oversized frames:** `decode` refuses a bulk string over `MAX_BULK_LEN` (512 MiB) or an array over `MAX_ARRAY_LEN` (1 Mi elements) before allocating, and an array's first allocation is capped at 1,024 slots whatever it claims.
+- **A client that leaves mid-pipeline or mid-reply** leaves nothing held: a pipelined batch's stripe guards, global guard and in-flight ticket are owned by its `PendingBatch` and drop with it.
+- **A slow reader:** a connection's replies are written by its own thread, which a slow reader stalls and nothing else waits on; pub/sub output, the one stream a client does not ask for, is cut off past `OUTBOX_LIMIT_BYTES` (32 MiB), held by `a_connection_that_falls_behind_is_cut_off_not_buffered`.
+- **While a node loads,** commands answer `LOADING` (BUG-0174).
+- **TLS:** the handshake runs on the connection's own thread at its first read, so a client that never finishes it holds what any idle connection holds, which the connection cap bounds (`conn_cap_drill.sh`).
+- **Still open:** nothing in this area's questions.
+
 ## F. Proxy: routing, retries and backend failures
 
 **P2** · ≈ 1,900 lines · reviewer: network and distributed systems
@@ -337,6 +346,13 @@ EVAL and EVALSHA in the embedded Lua VM, the key guard that limits what a script
 
 **Rules and history:** [ADR-0012](adr/0012-same-slot-transactions.md), [ADR-0051](adr/0051-rate-limiters-measured-and-running-lua.md), [ADR-0052](adr/0052-job-queues-on-flint-measured.md), [ADR-0053](adr/0053-transactions-across-slots-measured.md), [ADR-0060](adr/0060-redisearch-ft-vector-surface.md), [BUG-0181](bugs/0181-a-cross-slot-mset-in-multi-failed-alone-and-the-rest-applied.md), [BUG-0189](bugs/0189-a-script-longer-than-4-kib-was-refused-as-an-oversized-key.md), [command-support.md](command-support.md)
 
+**Swept so far (2026-11-13), by reading.**
+
+- **The script libraries do not recurse on a script's input past a bound:** cjson's encoder and decoder and cmsgpack's decoder walk with stacks of their own, at Valkey's depths (1,000) and with its messages, and cmsgpack's encoder recurses no deeper than `MSGPACK_MAX_NESTING` (16). Not fuzzed.
+- **A refused admission or a failed commit of `EXEC`** applies nothing: the transaction clears the single command's gates (`check_node_health`, `admit_write_path`) over its whole queue before it takes the lock, and commits one `WriteBatch`; a failed commit answers `ERR transaction commit failed: …` and an engine fault `ERR transaction aborted, nothing applied: …` (BUG-0284). Neither is `EXECABORT`, and both are an error reply to `EXEC` a client raises on.
+- **WATCH** is cleared before the commit, whatever it answers (`TxnState::end`).
+- **Still open:** whether every script path ends in a discard or a commit, `pcall` included, and what stops a runaway script and what it leaves held.
+
 ## I. Slot migration and rebalancing
 
 **P2** · ≈ 2,300 lines · reviewer: distributed systems
@@ -362,6 +378,12 @@ Moving slots between pairs: the copy, the phase records, the cut-over, the purge
 - Malformed migration rows are skipped. Is a skip logged, so a corrupt record is noticed?
 
 **Rules and history:** [ADR-0023](adr/0023-slot-aligned-bulk-eviction.md), [ADR-0030](adr/0030-fleet-growth-and-a-tenants-proxy-subset.md), [architecture.md](architecture.md)
+
+**Swept so far (2026-11-13).**
+
+- **A migration record that does not decode** stops the node at its next start since BUG-0287 (`scan_all_migrations_checked` answers `Corrupt`, and startup refuses the store), so a corrupt record is noticed. While the node runs, `FLINTSLOTSTATS` and `FLINTMIGRATIONS` still list through the unchecked scan, which skips such a record without a word.
+- **A record that cannot be read** is no longer read as no record (BUG-0287): the slot gate refuses the command, and `FLINTMIGRATEOUT` ships nothing.
+- **Still open:** the crash matrix (each party dying at each phase), whether a purge can follow an incomplete copy, and `call_retrying`'s resend of a partly copied batch were not swept again here; `slot_cutover_recovery_drill.sh`, `slot_cutover_drill.sh` and BUG-0132's fix are what hold them today.
 
 ## J. Commands and data types
 
