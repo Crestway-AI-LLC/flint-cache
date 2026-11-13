@@ -345,6 +345,46 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&rt, f);
     }
 
+    /// BUG-0288: a backend that accepts the connection and never answers its
+    /// handshake, as a frozen process's kernel does, fails the dial within
+    /// the budget instead of holding it for as long as it stays frozen.
+    #[test]
+    fn a_dial_to_a_backend_that_never_answers_fails_within_the_budget() {
+        run(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            tokio::task::spawn_local(async move {
+                let mut held = Vec::new();
+                while let Ok((s, _)) = listener.accept().await {
+                    held.push(s);
+                }
+            });
+            let key = Key {
+                addr,
+                ns: b"0".to_vec(),
+                async_writes: false,
+                whole: false,
+                channel: false,
+                lane: Lane::Write,
+            };
+            let t0 = std::time::Instant::now();
+            let dialed = dial(&key, &None).await;
+            let took = t0.elapsed();
+            assert!(
+                matches!(&dialed, Err(e) if e.kind() == std::io::ErrorKind::TimedOut),
+                "{:?}",
+                dialed.as_ref().err()
+            );
+            assert!(
+                took >= crate::BACKEND_TIMEOUT
+                    && took < crate::BACKEND_TIMEOUT + std::time::Duration::from_secs(2),
+                "the dial gave up after {took:?}"
+            );
+        });
+    }
+
     #[test]
     fn one_caller_holds_its_whole_pipeline_in_flight() {
         const N: usize = 16;
@@ -628,14 +668,41 @@ async fn exchange(s: &mut AsyncStream, frame: &[u8]) -> std::io::Result<Value> {
     }
 }
 
-/// Dial and hand-shake a backend connection: RESP3, then the namespace pin.
+/// Dial and hand-shake a backend connection, within `BACKEND_TIMEOUT`
+/// (BUG-0288).
 ///
-/// Deliberately the same two steps, in the same order, with the same
-/// acceptance checks as the blocking `dial_backend`. The namespace MUST be
-/// pinned before any data command can travel, or a connection could carry one
-/// tenant's command under another's binding — the handshake is the tenant
-/// boundary, not a formality.
+/// The reply budget starts only once a connection exists, and the dial had
+/// none of its own: neither the TCP connect nor the handshake's reads were
+/// bounded. A backend that is frozen rather than dead (a stalled disk, a
+/// paused VM, SIGSTOP) still completes the TCP handshake in its kernel, so a
+/// dial to it waited as long as the freeze lasted. Every request that timed
+/// out on a live connection retires it and redials, so the proxy could not
+/// chase a promotion the controller had already made: measured, the replica
+/// promoted 7 s into a 40 s freeze, and the client was answered `ERR backend
+/// unavailable` at 13 s, when the frozen node was killed. Bounded, a failed
+/// dial is an error like any other, and `forward` rediscovers and retries.
 async fn dial(
+    key: &Key,
+    tls: &Option<std::sync::Arc<flint_tls::ReloadableClientConfig>>,
+) -> std::io::Result<AsyncStream> {
+    match tokio::time::timeout(crate::BACKEND_TIMEOUT, dial_unbounded(key, tls)).await {
+        Ok(dialed) => dialed,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "backend {} did not complete its connection handshake within {:?}",
+                key.addr,
+                crate::BACKEND_TIMEOUT
+            ),
+        )),
+    }
+}
+
+/// Dial and hand-shake a backend connection: RESP3, then the namespace pin.
+/// The namespace MUST be pinned before any data command can travel, or a
+/// connection could carry one tenant's command under another's binding: the
+/// handshake is the tenant boundary, not a formality.
+async fn dial_unbounded(
     key: &Key,
     tls: &Option<std::sync::Arc<flint_tls::ReloadableClientConfig>>,
 ) -> std::io::Result<AsyncStream> {

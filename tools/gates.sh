@@ -226,7 +226,7 @@ CORE="${FLINT_CORE_ORDER:-kill_order bind_dial_sites seat_names restart repl kil
       backup_seat gc_sweep bigkey_delete keystat start_guard spawn_duplicate seat_log cold_start_roles
       build_stamp config_drift tenant_status proxy_conformance edge_roll
       cpha_roll admin_gated_proxy edge_ca_trust chaos_edge_tls
-      cert_rotate control_tls controller_ha controller_managed controller_slow_master controller_stall
+      cert_rotate control_tls controller_ha controller_managed controller_slow_master proxy_frozen_master controller_stall
       controller_multipair controlplane cp_growth cp_publish failover_bystander failover_churn handover_hold gates stall_evidence bug_state_markers adr_state_markers client_compat_fetch_reasons port_allocator internal_mtls json lease lease_after_repoint cp_restart_tenant_flags
       fanout_timeout loaded_promote loading_visible m3_exit migrate_slots min_replicas node_tls proxy_backpressure
       proxy_cache proxy_tls read_under_stall replica_reads replica_stale_fence rw_isolation

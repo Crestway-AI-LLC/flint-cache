@@ -263,6 +263,12 @@ How the proxy finds the right pair, follows MOVED, rediscovers a master after a 
 
 **Rules and history:** [ADR-0020](adr/0020-proxy-backend-multiplexing.md), [ADR-0021](adr/0021-proxy-async-worker-model.md), [ADR-0048](adr/0048-cross-slot-mget-through-the-proxy.md), [ADR-0049](adr/0049-cross-slot-rename-and-spring-sessions-login.md), [BUG-0041](bugs/0041-one-client-error-escaped-the-retry-budget-during-a-promotion.md), [BUG-0088](bugs/0088-failover-drill-sheds-on-the-shipped-write-deadline.md), [BUG-0098](bugs/0098-the-proxy-forwards-the-one-reply-that-means-retry-me.md), [BUG-0199](bugs/0199-the-proxy-leaked-every-private-connection-and-the-leak-failed-over-a-serving-master.md), [BUG-0200](bugs/0200-a-family-command-blocked-its-proxy-worker.md), [retry-safety.md](retry-safety.md)
 
+**Swept so far (2026-11-13).**
+
+- **A frozen master:** the proxy's backend dial had no budget, so through a failover of a master that froze rather than died, a client waited out the freeze or was answered an error after the replica had been promoted ([BUG-0288](bugs/0288-a-proxy-client-waited-out-a-frozen-master-after-its-replica-was-promoted.md)). The dial now runs within `BACKEND_TIMEOUT`, held by `proxy_frozen_master_drill.sh`.
+- **A non-idempotent write retried after it may have applied:** not on a node that stalls. Frozen 6 to 30 s with one `INCR` in flight, a single node applied it once, and a frozen master whose replica was promoted applied it once on the new master. Every retry `forward` makes follows an error or a timeout, so a write staged on a live connection before a freeze can still apply on the old master after it thaws, if it has not fenced itself (ADR-0018) by then; not measured. A write in flight when its master dies is retried on the promoted replica, which may already hold it by replication: that is a second apply, and `retry-safety.md` does not say that the proxy retries for the client. Not measured; proposed as a question for the retry-safety page, not built.
+- **Still open:** the other four questions: a connection broken mid-reply, a fan-out that loses one pair, broken pooled connections, and the `-INDEXED` resend.
+
 ## G. Proxy: client sessions
 
 **P2** · ≈ 3,500 lines · reviewer: network servers, multi-tenant systems
