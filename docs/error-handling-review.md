@@ -303,7 +303,11 @@ One client's session through the proxy: auth, quotas, MULTI/EXEC pinned to a bac
 **Swept so far (2026-11-13).**
 
 - **The near-cache:** the proxy sends no invalidations between proxies, so the question becomes its own promise, read-your-own-writes through one proxy, and that broke: a GET that read before a write through the same proxy and came back after the write's invalidation cached the old value, and the writer read it back for up to the TTL ([BUG-0289](bugs/0289-a-proxy-near-cache-fill-that-raced-a-write-served-the-writer-its-old-value.md)). A fill now carries a ticket from its miss and is dropped if its key was invalidated since; `proxy_cache_ryow_drill.sh` holds it.
-- **Still open:** the other four questions: auth failures, a control-plane snapshot that fails to apply, the pinned backend lost between MULTI and EXEC, and subscribers when a backend is lost.
+- **Auth failures** look alike and are counted, by reading: a token the proxy does not hold is `WRONGPASS invalid token` whatever it is, and `auth_fail_total` counts it. One difference stays: a session already authenticated as one tenant that presents another tenant's valid token is answered `already authenticated as another tenant`, uncounted, where an invalid one is `WRONGPASS`, so a session can test a guess for validity. Tokens are random, so this is noted, not changed.
+- **A control-plane snapshot that fails to apply** leaves the last good one, by reading: a frame that is not a `SNAPSHOT` with a version, pairs and tenants is ignored and not acknowledged. A well-formed frame with an entry that does not parse has that entry skipped, not the frame refused: a slot range or an ownership exception that does not parse leaves routing to the pair's default, which a node's `-MOVED` corrects.
+- **The pinned backend lost between MULTI and EXEC** ends in a visible abort with nothing applied: held by `txn_failure_drill.sh` (BUG-0190).
+- **Subscribers when a backend is lost are not told.** The proxy redials the link and registers its subscriptions again, and messages published in between are lost: delivery is at most once, as the module says. Unlike a Redis client, whose own connection breaks, the client's connection to the proxy stays up, so it cannot tell that it missed anything. A design question, not built: closing the subscribed clients' connections when a link is lost would let them notice, at the cost of every subscriber reconnecting at each failover.
+- **Still open:** nothing in this area's questions.
 
 ## H. Scripts and transactions
 
