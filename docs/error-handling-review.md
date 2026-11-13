@@ -267,7 +267,10 @@ How the proxy finds the right pair, follows MOVED, rediscovers a master after a 
 
 - **A frozen master:** the proxy's backend dial had no budget, so through a failover of a master that froze rather than died, a client waited out the freeze or was answered an error after the replica had been promoted ([BUG-0288](bugs/0288-a-proxy-client-waited-out-a-frozen-master-after-its-replica-was-promoted.md)). The dial now runs within `BACKEND_TIMEOUT`, held by `proxy_frozen_master_drill.sh`.
 - **A non-idempotent write retried after it may have applied:** not on a node that stalls. Frozen 6 to 30 s with one `INCR` in flight, a single node applied it once, and a frozen master whose replica was promoted applied it once on the new master. Every retry `forward` makes follows an error or a timeout, so a write staged on a live connection before a freeze can still apply on the old master after it thaws, if it has not fenced itself (ADR-0018) by then; not measured. A write in flight when its master dies is retried on the promoted replica, which may already hold it by replication: that is a second apply, and `retry-safety.md` does not say that the proxy retries for the client. Not measured; proposed as a question for the retry-safety page, not built.
-- **Still open:** the other four questions: a connection broken mid-reply, a fan-out that loses one pair, broken pooled connections, and the `-INDEXED` resend.
+- **A connection broken mid-reply, and broken pooled connections,** by reading: the pooled connection's reader marks it dead on end of stream, a protocol error or an unsolicited reply, and fails every reply still owed with the cause; `conn_for` dials afresh for a dead connection, a reply that timed out retires its connection, and a private connection that failed is shut down and removed. No later request reads the rest of an earlier reply.
+- **A fan-out that loses a pair** answers an error, by reading: `DBSIZE`, `FLUSHALL` and `PROXYINDEXED` refuse any reply that is not an answer, a split `MGET` or multi-key `DEL`/`UNLINK`/`EXISTS` returns the first error, and `KEYS` and `SCAN` refuse a pair with no known master. A split `DEL` that fails part way has deleted the keys of the pairs before the failure, and says so only as the error; `DEL` is safe to retry.
+- **The `-INDEXED` resend** goes to the FT co-processor once, and only for a command outside a transaction and not on a co-processor's own channel, by reading.
+- **Still open:** nothing in this area's questions; the retry of a write in flight at master death is the open question above.
 
 ## G. Proxy: client sessions
 
@@ -296,6 +299,11 @@ One client's session through the proxy: auth, quotas, MULTI/EXEC pinned to a bac
 - If an invalidation cannot be delivered, is the near-cache entry dropped rather than served stale?
 
 **Rules and history:** [ADR-0012](adr/0012-same-slot-transactions.md), [ADR-0030](adr/0030-fleet-growth-and-a-tenants-proxy-subset.md), [ADR-0031](adr/0031-invalidating-a-near-cache-entry-the-proxy-did-not-write.md), [ADR-0053](adr/0053-transactions-across-slots-measured.md), [BUG-0081](bugs/0081-a-benign-read-timeout-rotates-the-proxys-control-plane-seat.md), [BUG-0202](bugs/0202-cpwatch-has-no-keepalive-so-idle-proxies-rotate-and-the-control-plane-leaks-a-thread-per-rotation.md), [BUG-0264](bugs/0264-the-proxy-liveness-check-was-a-refused-operator-command.md), [tenant-guide.md](tenant-guide.md)
+
+**Swept so far (2026-11-13).**
+
+- **The near-cache:** the proxy sends no invalidations between proxies, so the question becomes its own promise, read-your-own-writes through one proxy, and that broke: a GET that read before a write through the same proxy and came back after the write's invalidation cached the old value, and the writer read it back for up to the TTL ([BUG-0289](bugs/0289-a-proxy-near-cache-fill-that-raced-a-write-served-the-writer-its-old-value.md)). A fill now carries a ticket from its miss and is dropped if its key was invalidated since; `proxy_cache_ryow_drill.sh` holds it.
+- **Still open:** the other four questions: auth failures, a control-plane snapshot that fails to apply, the pinned backend lost between MULTI and EXEC, and subscribers when a backend is lost.
 
 ## H. Scripts and transactions
 

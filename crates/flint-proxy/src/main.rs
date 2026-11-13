@@ -4200,9 +4200,11 @@ enum Prefetch {
     /// The near-cache already answered it.
     Cached(Value),
     /// Staged on a pooled connection to this address, awaiting collection.
+    /// The ticket is a near-cache GET's (BUG-0289), taken at its miss.
     InFlight(
         tokio::sync::oneshot::Receiver<std::io::Result<Value>>,
         String,
+        Option<cache::FillTicket>,
     ),
 }
 
@@ -4446,6 +4448,10 @@ async fn prefetch_run(
             plan[i] = Prefetch::Cached(Value::Bulk(Some(v)));
             continue;
         }
+        // Before the GET goes to the backend (BUG-0289).
+        let fill = cacheable
+            .then(|| topo.cache.fill_ticket(ns, &args[1]))
+            .flatten();
         // Routing not settled (mid-failover): stop here and let `forward`'s
         // rediscovery loop do what it already does well, one command at a
         // time. Staging into an unknown topology would only queue commands
@@ -4477,7 +4483,7 @@ async fn prefetch_run(
         };
         match lease.stage(raw) {
             Ok(t) => {
-                plan[i] = Prefetch::InFlight(t, addr);
+                plan[i] = Prefetch::InFlight(t, addr, fill);
                 staged = i + 1;
             }
             // At the connection's in-flight cap, or the connection died. Stop
@@ -4565,16 +4571,12 @@ async fn data_command_inner(
     // quota gate here would charge the tenant's bucket twice for one command.
     let prefetched = match prefetch {
         Prefetch::Shed(v) | Prefetch::Cached(v) => return v,
-        Prefetch::InFlight(t, addr) => Some((t, addr)),
+        Prefetch::InFlight(t, addr, fill) => Some((t, addr, fill)),
         Prefetch::None => None,
     };
-    if let Some((ticket, addr)) = prefetched {
+    if let Some((ticket, addr, fill)) = prefetched {
         // Already gated, already a cache miss, already routed and on the
         // wire. What remains is the reply and the cache write-back.
-        let cacheable = local_cache
-            && topo.cache.enabled()
-            && args.len() == 2
-            && args[0].eq_ignore_ascii_case(b"GET");
         let b = backends.get_or_insert_with(|| {
             Backends::new(
                 ns.to_vec(),
@@ -4589,7 +4591,7 @@ async fn data_command_inner(
             args,
             forward_collect(topo, b, ns, args, raw, ticket, addr).await,
         );
-        cache_writeback(topo, ns, args, &reply, local_cache, cacheable);
+        cache_writeback(topo, ns, args, &reply, local_cache, fill);
         return reply;
     }
     // Scripts (ADR-0051). A script runs on the pair that owns its keys, and
@@ -4756,6 +4758,10 @@ async fn data_command_inner(
     if let Some(v) = cacheable.then(|| topo.cache.get(ns, &args[1])).flatten() {
         return Value::Bulk(Some(v));
     }
+    // Before the GET goes to the backend (BUG-0289).
+    let fill = cacheable
+        .then(|| topo.cache.fill_ticket(ns, &args[1]))
+        .flatten();
     // D7: route to a replica only if the tenant opted in AND this is a read
     // (writes stay on the master).
     let read_replica = replica_reads
@@ -4776,7 +4782,7 @@ async fn data_command_inner(
         args,
         handle(topo, b, ns, args, raw, read_replica, idle).await,
     );
-    cache_writeback(topo, ns, args, &reply, local_cache, cacheable);
+    cache_writeback(topo, ns, args, &reply, local_cache, fill);
     reply
 }
 
@@ -4859,10 +4865,12 @@ fn cache_writeback(
     args: &[Vec<u8>],
     reply: &Value,
     local_cache: bool,
-    cacheable: bool,
+    fill: Option<cache::FillTicket>,
 ) {
-    if cacheable && let Value::Bulk(Some(v)) = reply {
-        topo.cache.put(ns, &args[1], v);
+    if let Some(ticket) = fill
+        && let Value::Bulk(Some(v)) = reply
+    {
+        topo.cache.put_filled(ns, &args[1], v, ticket);
     }
     // A write through THIS proxy invalidates its local entries —
     // read-your-own-writes through one proxy. (A write through another

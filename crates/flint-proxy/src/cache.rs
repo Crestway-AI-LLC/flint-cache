@@ -51,6 +51,36 @@ struct Inner {
     /// entry in that slot is stale, and when that was recorded
     /// (`invalidate_slot`).
     slot_floors: HashMap<Vec<u8>, HashMap<u16, (u64, Instant)>>,
+    /// Invalidations by key-hash bucket, and of whole slots or namespaces:
+    /// what a GET's [`FillTicket`] is checked against (BUG-0289). A bucket
+    /// absent here has seen none.
+    invalidated: HashMap<usize, u64>,
+    wide_invalidations: u64,
+}
+
+/// Key-hash buckets for [`FillTicket`]. Two keys in one bucket only cost a
+/// GET its fill when the other key is written; nothing stale is ever cached.
+const FILL_BUCKETS: usize = 4096;
+
+/// What a GET that missed saw of this proxy's invalidations before it went to
+/// the backend (BUG-0289). Its reply is cached only if nothing invalidated
+/// the key since: a write through this proxy that landed after the GET read
+/// the backend, and was invalidated before the GET's reply came back, would
+/// otherwise have its old value cached after its invalidation, and the
+/// writer would read that old value through the proxy it wrote by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillTicket {
+    bucket: usize,
+    seen: u64,
+    wide: u64,
+}
+
+fn fill_bucket(ns: &[u8], key: &[u8]) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ns.hash(&mut h);
+    key.hash(&mut h);
+    (h.finish() as usize) % FILL_BUCKETS
 }
 
 impl Inner {
@@ -221,7 +251,10 @@ impl ProxyCache {
         self.max_bytes.store(max_bytes, Ordering::Relaxed);
         if let Ok(mut inner) = self.inner.lock() {
             if ttl_ms == 0 {
+                // A ticket taken before the reset must not match after it.
+                let wide = inner.wide_invalidations + 1;
                 *inner = Inner::default();
+                inner.wide_invalidations = wide;
             } else {
                 Self::evict_to_budget(&mut inner, max_bytes as usize);
             }
@@ -273,9 +306,34 @@ impl ProxyCache {
         None
     }
 
-    /// Cache a GET's bulk reply. Values larger than the whole budget are
-    /// skipped (they would evict everything and still not fit).
+    /// Taken by a GET that missed, before it goes to the backend: see
+    /// [`FillTicket`].
+    pub fn fill_ticket(&self, ns: &[u8], key: &[u8]) -> Option<FillTicket> {
+        let bucket = fill_bucket(ns, key);
+        let inner = self.inner.lock().ok()?;
+        Some(FillTicket {
+            bucket,
+            seen: inner.invalidated.get(&bucket).copied().unwrap_or(0),
+            wide: inner.wide_invalidations,
+        })
+    }
+
+    /// Cache a GET's bulk reply, unless the key was invalidated since its
+    /// ticket was taken (BUG-0289).
+    pub fn put_filled(&self, ns: &[u8], key: &[u8], val: &[u8], ticket: FillTicket) {
+        self.insert(ns, key, val, Some(ticket));
+    }
+
+    /// Cache a value with no ticket to check. Tests only: every GET the proxy
+    /// serves fills through [`Self::put_filled`].
+    #[cfg(test)]
     pub fn put(&self, ns: &[u8], key: &[u8], val: &[u8]) {
+        self.insert(ns, key, val, None);
+    }
+
+    /// Values larger than the whole budget are skipped (they would evict
+    /// everything and still not fit).
+    fn insert(&self, ns: &[u8], key: &[u8], val: &[u8], ticket: Option<FillTicket>) {
         let ttl = self.ttl_for(ns);
         if ttl == 0 {
             return;
@@ -289,6 +347,14 @@ impl ProxyCache {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        // Checked under the same lock every invalidation takes, so none can
+        // fall between the check and the insert.
+        if let Some(t) = ticket
+            && (inner.invalidated.get(&t.bucket).copied().unwrap_or(0) != t.seen
+                || inner.wide_invalidations != t.wide)
+        {
+            return;
+        }
         inner.generation += 1;
         let generation = inner.generation;
         if let Some(old) = inner.map.insert(
@@ -319,6 +385,7 @@ impl ProxyCache {
             return;
         }
         if let Ok(mut inner) = self.inner.lock() {
+            *inner.invalidated.entry(fill_bucket(ns, key)).or_insert(0) += 1;
             inner.remove(&composite(ns, key));
         }
     }
@@ -339,6 +406,7 @@ impl ProxyCache {
         let ttl_max = std::time::Duration::from_millis(self.ttl_max_ms.load(Ordering::Relaxed));
         let now = Instant::now();
         if let Ok(mut inner) = self.inner.lock() {
+            inner.wide_invalidations += 1;
             let floor = inner.generation;
             let floors = inner.slot_floors.entry(ns.to_vec()).or_default();
             floors.insert(slot, (floor, now));
@@ -359,6 +427,7 @@ impl ProxyCache {
         prefix.extend_from_slice(&(ns.len() as u32).to_be_bytes());
         prefix.extend_from_slice(ns);
         if let Ok(mut inner) = self.inner.lock() {
+            inner.wide_invalidations += 1;
             let doomed: Vec<Vec<u8>> = inner
                 .map
                 .keys()
@@ -425,6 +494,64 @@ impl ProxyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BUG-0289: a GET that read the backend before a write through this
+    /// proxy, and came back after that write's invalidation, must not cache
+    /// what it read. Nor after a slot's or a namespace's invalidation, or a
+    /// reset; and another key's write does not cost it the fill.
+    #[test]
+    fn a_fill_invalidated_since_its_ticket_is_not_cached() {
+        let c = ProxyCache::new(60_000, 1 << 20);
+        let t = c.fill_ticket(b"acme", b"k").expect("ticket");
+        c.invalidate(b"acme", b"k");
+        c.put_filled(b"acme", b"k", b"old", t);
+        assert_eq!(
+            c.get(b"acme", b"k"),
+            None,
+            "the write's invalidation came after the read"
+        );
+
+        let t = c.fill_ticket(b"acme", b"k").expect("ticket");
+        c.put_filled(b"acme", b"k", b"new", t);
+        assert_eq!(
+            c.get(b"acme", b"k").as_deref(),
+            Some(b"new".as_slice()),
+            "nothing since"
+        );
+
+        let t = c.fill_ticket(b"acme", b"j").expect("ticket");
+        c.invalidate_slot(b"acme", 7);
+        c.put_filled(b"acme", b"j", b"old", t);
+        assert_eq!(
+            c.get(b"acme", b"j"),
+            None,
+            "a script's slot-wide invalidation"
+        );
+
+        let t = c.fill_ticket(b"acme", b"j").expect("ticket");
+        c.invalidate_ns(b"acme");
+        c.put_filled(b"acme", b"j", b"old", t);
+        assert_eq!(c.get(b"acme", b"j"), None, "a FLUSHALL's");
+
+        let t = c.fill_ticket(b"acme", b"j").expect("ticket");
+        c.configure(0, 1 << 20);
+        c.configure(60_000, 1 << 20);
+        c.put_filled(b"acme", b"j", b"old", t);
+        assert_eq!(c.get(b"acme", b"j"), None, "a ticket from before a reset");
+
+        let t = c.fill_ticket(b"acme", b"j").expect("ticket");
+        let other = (0..10_000)
+            .map(|i| format!("o{i}"))
+            .find(|k| fill_bucket(b"acme", k.as_bytes()) != fill_bucket(b"acme", b"j"))
+            .expect("a key in another bucket");
+        c.invalidate(b"acme", other.as_bytes());
+        c.put_filled(b"acme", b"j", b"v", t);
+        assert_eq!(
+            c.get(b"acme", b"j").as_deref(),
+            Some(b"v".as_slice()),
+            "another key's write"
+        );
+    }
 
     #[test]
     fn hit_miss_ttl_and_budget() {
