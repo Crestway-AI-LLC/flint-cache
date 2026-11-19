@@ -300,6 +300,26 @@ fn arg(name: &str) -> Option<String> {
     std::env::args().skip_while(|a| a != name).nth(1)
 }
 
+/// A flag's value, parsed; `None` when the flag is absent.
+///
+/// A value that does not parse ends the process, status 2, naming the flag,
+/// as an unknown flag does (`reject_unknown_flags`). It fell back to the
+/// default without a word (BUG-0290): `--min-replicas-to-write one` started a
+/// master that acknowledged writes no replica held, and `--wal-fsync-ms 50O`
+/// one that synced its WAL every 500 ms. Through `hard_exit`, since some
+/// flags are read after the store has opened.
+fn flag<T: std::str::FromStr>(name: &str) -> Option<T> {
+    let raw = arg(name)?;
+    match raw.parse() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            elog!("flint-server: `{name} {raw}`: the value does not parse; nothing was started");
+            elog!("             run `flint-server --help` for the accepted set (BUG-0290)");
+            hard_exit(2);
+        }
+    }
+}
+
 /// Marker file dropped beside a data dir whose contents can no longer be
 /// continued from a master: the next start with `--replica-of` discards the
 /// directory and full-syncs instead of resuming.
@@ -2331,17 +2351,15 @@ fn main() -> std::io::Result<()> {
     // ADR-0014 D2: the drift check needs to know how long this seat has
     // been up, to tell real divergence from a node mid-roll.
     heat::mark_process_start();
-    let port = arg("--port")
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(6380);
+    let port = flag::<u16>("--port").unwrap_or(6380);
     let _ = SELF_ADDR.set(format!("127.0.0.1:{port}"));
-    if let Some(n) = arg("--max-fullsync").and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(n) = flag::<usize>("--max-fullsync") {
         MAX_FULLSYNC.store(n.max(1), Ordering::Relaxed);
     }
-    if let Some(n) = arg("--replica-read-stale-ms").and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(n) = flag::<u64>("--replica-read-stale-ms") {
         REPLICA_STALE_MS.store(n, Ordering::Relaxed);
     }
-    if let Some(n) = arg("--max-conns").and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(n) = flag::<usize>("--max-conns") {
         MAX_CONNS.store(n.max(1), Ordering::Relaxed);
     }
     let _ = JOURNAL_TARGET.set(arg("--journal"));
@@ -2392,8 +2410,7 @@ fn main() -> std::io::Result<()> {
     // total, and five concurrent max-size reads is ~8.1 GB. 0 disables, and
     // is the default: a new refusal path is not switched on for existing
     // workloads by inference, the way eviction shipped opt-in.
-    let read_budget_pct: u8 = arg("--collection-read-budget-pct")
-        .and_then(|v| v.parse().ok())
+    let read_budget_pct: u8 = flag("--collection-read-budget-pct")
         .unwrap_or(flint_storage::admission::DEFAULT_COLLECTION_READ_BUDGET_PCT);
     // `observe` runs the same arithmetic and admits anyway, counting what it
     // would have refused. It exists because the bound ships OFF and the only
@@ -2773,8 +2790,7 @@ fn main() -> std::io::Result<()> {
             // DEFAULTS ARE UNCHANGED on purpose. These are for tests and for
             // operators who have measured their own fleet, not a new
             // recommended value: a short window is the livelock in BUG-0012.
-            let wal_ttl = arg("--wal-ttl-seconds")
-                .and_then(|v| v.parse::<u64>().ok())
+            let wal_ttl = flag::<u64>("--wal-ttl-seconds")
                 .unwrap_or(flint_storage::rocks::DEFAULT_WAL_TTL_SECONDS);
             // DERIVED FROM THE VOLUME, not a constant (BUG-0079). 8 GiB is
             // forty-one seconds of WAL at 200 MB/s, so the byte term pruned
@@ -2817,7 +2833,7 @@ fn main() -> std::io::Result<()> {
                     flint_storage::rocks::DEFAULT_WAL_SIZE_LIMIT_MB
                 }
             };
-            let pinned = arg("--wal-size-limit-mb").and_then(|v| v.parse::<u64>().ok());
+            let pinned = flag::<u64>("--wal-size-limit-mb");
             let wal_mb = pinned.unwrap_or(derived_mb);
             WAL_BUDGET_MB.store(wal_mb, Ordering::Relaxed);
             // Record WHY, not just what. Order matters: an operator pin wins
@@ -3118,20 +3134,15 @@ fn main() -> std::io::Result<()> {
     // fixed poll and skips the fsync.
     #[cfg(feature = "rocks")]
     {
-        let wal_fsync_ms: u64 = arg("--wal-fsync-ms")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(500);
+        let wal_fsync_ms: u64 = flag("--wal-fsync-ms").unwrap_or(500);
         WAL_FSYNC_MS.store(wal_fsync_ms, Ordering::Relaxed);
         // Slot-migration copy-rate cap (bytes/sec; 0 = unlimited, the default).
-        let migrate_rate_bytes: u64 = arg("--migrate-rate-bytes")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let migrate_rate_bytes: u64 = flag("--migrate-rate-bytes").unwrap_or(0);
         MIGRATE_RATE_BYTES.store(migrate_rate_bytes, Ordering::Relaxed);
         // Full-sync serve cap (bytes/sec; 0 = unlimited). Defaults non-zero —
         // see FULLSYNC_RATE_BYTES for why the default is the case that hurts.
-        let fullsync_rate_bytes: u64 = arg("--fullsync-rate-bytes")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_FULLSYNC_RATE_BYTES);
+        let fullsync_rate_bytes: u64 =
+            flag("--fullsync-rate-bytes").unwrap_or(DEFAULT_FULLSYNC_RATE_BYTES);
         FULLSYNC_RATE_BYTES.store(fullsync_rate_bytes, Ordering::Relaxed);
         if fullsync_rate_bytes == 0 {
             elog!(
@@ -3140,9 +3151,8 @@ fn main() -> std::io::Result<()> {
             );
         }
         // End-to-end write deadline (ms; 0 = no deadline, unbounded queueing).
-        let write_deadline_ms: u64 = arg("--write-deadline-ms")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_WRITE_DEADLINE_MS);
+        let write_deadline_ms: u64 =
+            flag("--write-deadline-ms").unwrap_or(DEFAULT_WRITE_DEADLINE_MS);
         WRITE_DEADLINE_MS.store(write_deadline_ms, Ordering::Relaxed);
         if write_deadline_ms == 0 {
             elog!(
@@ -3218,12 +3228,8 @@ fn main() -> std::io::Result<()> {
     // RPO knobs: --lag-soft-ms delays writes, --lag-hard-ms sheds them.
     // The hard cap is the advertised worst-case failover RPO (per-tenant
     // tiers arrive with the control plane).
-    let lag_soft = arg("--lag-soft-ms")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(repl_hub::DEFAULT_LAG_SOFT_MS);
-    let lag_hard = arg("--lag-hard-ms")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(repl_hub::DEFAULT_LAG_HARD_MS);
+    let lag_soft = flag("--lag-soft-ms").unwrap_or(repl_hub::DEFAULT_LAG_SOFT_MS);
+    let lag_hard = flag("--lag-hard-ms").unwrap_or(repl_hub::DEFAULT_LAG_HARD_MS);
     if lag_soft != repl_hub::DEFAULT_LAG_SOFT_MS || lag_hard != repl_hub::DEFAULT_LAG_HARD_MS {
         elog!("lag caps: soft={lag_soft}ms hard={lag_hard}ms");
     }
@@ -3244,9 +3250,7 @@ fn main() -> std::io::Result<()> {
     // on every single failover. docs/failover.md states that trade for
     // operators; the guard that IS on by default for pair members is the
     // widowed grace, which buys the same bound without it.
-    let min_replicas: u32 = arg("--min-replicas-to-write")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let min_replicas: u32 = flag("--min-replicas-to-write").unwrap_or(0);
     let hub = Arc::new(ReplHub::new(lag_soft, lag_hard, min_replicas));
     // ADR-0022: shed writes once the master outruns its SLOWEST live replica
     // by this many sequences, so a lagging replica meets backpressure before
@@ -3255,7 +3259,7 @@ fn main() -> std::io::Result<()> {
     // in INFO if values are much bigger or smaller than ~1 KB.
     // Default DERIVED from the archive budget rather than fixed, so the gate
     // and the thing it guards cannot drift apart again (BUG-0079).
-    match arg("--wal-headroom-seq").and_then(|v| v.parse::<u64>().ok()) {
+    match flag::<u64>("--wal-headroom-seq") {
         Some(v) => {
             hub.set_wal_headroom_shed_seq(v);
             elog!("wal headroom shed threshold: {v} sequences (operator override)");
@@ -3279,9 +3283,7 @@ fn main() -> std::io::Result<()> {
     // ever arrived" behaviour. The TTL bounds the post-promotion split-brain
     // window, so it must stay SHORT — the availability win of ADR-0018 comes
     // from who holds the fence, not from loosening it.
-    let lease_ttl_ms: u64 = arg("--lease-ttl-ms")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let lease_ttl_ms: u64 = flag("--lease-ttl-ms").unwrap_or(0);
 
     // --widowed-grace-ms: how long this node may keep accepting writes with
     // NO live replica before it sheds. The lag cap cannot bound that window
@@ -3289,7 +3291,7 @@ fn main() -> std::io::Result<()> {
     // at zero, which also freezes every freshly promoted master until its
     // replacement syncs. 0 = off, which is right for a standalone node;
     // flintctl turns it on for pair members. See ReplHub::widowed_beyond_grace.
-    if let Some(v) = arg("--widowed-grace-ms").and_then(|v| v.parse().ok()) {
+    if let Some(v) = flag("--widowed-grace-ms") {
         hub.set_widowed_grace_ms(v);
     }
 
@@ -3300,21 +3302,16 @@ fn main() -> std::io::Result<()> {
     // the envelope's structural 64KB one (the subkey length frame is 2
     // bytes); 0 means ceiling only.
     let limits = commands::Limits {
-        max_value_bytes: arg("--max-value-bytes")
-            .and_then(|v| v.parse().ok())
+        max_value_bytes: flag("--max-value-bytes")
             .unwrap_or(flint_storage::DEFAULT_MAX_VALUE_BYTES),
-        max_key_bytes: arg("--max-key-bytes")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(flint_storage::DEFAULT_MAX_KEY_BYTES),
+        max_key_bytes: flag("--max-key-bytes").unwrap_or(flint_storage::DEFAULT_MAX_KEY_BYTES),
         // A Lua script's limits (ADR-0051): past either it is stopped and
         // nothing it wrote is kept.
         script: script::ScriptLimits {
-            time: arg("--script-time-limit-ms")
-                .and_then(|v| v.parse().ok())
+            time: flag("--script-time-limit-ms")
                 .map(std::time::Duration::from_millis)
                 .unwrap_or(script::DEFAULT_TIME_LIMIT),
-            memory_bytes: arg("--script-memory-limit-mb")
-                .and_then(|v| v.parse::<usize>().ok())
+            memory_bytes: flag::<usize>("--script-memory-limit-mb")
                 .map(|mb| mb << 20)
                 .unwrap_or(script::DEFAULT_MEMORY_LIMIT),
         },
@@ -3370,18 +3367,12 @@ fn main() -> std::io::Result<()> {
     // disable that half, and both to 0 to turn the gate off entirely.
     if let Some(dir) = data_dir_for_guard.clone() {
         let thresholds = diskguard::Thresholds {
-            min_free_pct: arg("--disk-min-free-pct")
-                .and_then(|v| v.parse().ok())
+            min_free_pct: flag("--disk-min-free-pct")
                 .unwrap_or(diskguard::Thresholds::default().min_free_pct),
-            min_free_bytes: arg("--disk-min-free-bytes")
-                .and_then(|v| v.parse().ok())
+            min_free_bytes: flag("--disk-min-free-bytes")
                 .unwrap_or(diskguard::Thresholds::default().min_free_bytes),
         };
-        let every = std::time::Duration::from_millis(
-            arg("--disk-sample-ms")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2_000),
-        );
+        let every = std::time::Duration::from_millis(flag("--disk-sample-ms").unwrap_or(2_000));
         elog!(
             "disk guard: min-free {}% or {} bytes, sampling {} every {:?} OR SOONER",
             thresholds.min_free_pct,
@@ -3541,8 +3532,7 @@ fn main() -> std::io::Result<()> {
         {
             match (arg("--async-writes"), rocks.clone()) {
                 (spec, Some(rk)) => {
-                    let cap = arg("--async-queue-cap")
-                        .and_then(|v| v.parse::<usize>().ok())
+                    let cap = flag::<usize>("--async-queue-cap")
                         .unwrap_or(write_queue::DEFAULT_QUEUE_CAP);
                     let scope = match &spec {
                         Some(s) => {
@@ -10575,11 +10565,22 @@ mod accepted_flags {
     #[test]
     fn every_arg_call_site_is_listed() {
         let src = include_str!("main.rs");
-        let needle = concat!("arg(", '"');
+        // Read by `arg`, `flag` or `flag::<T>` (BUG-0290): the flag's name is
+        // the quoted string that opens the call.
+        let needle = concat!("(", '"', "--");
         let mut missing: Vec<String> = Vec::new();
         let mut seen = 0usize;
         for (i, _) in src.match_indices(needle) {
-            let rest = &src[i + needle.len()..];
+            let before = &src[..i];
+            let reader = before.ends_with("arg")
+                || before.ends_with("flag")
+                || before
+                    .rfind("flag::<")
+                    .is_some_and(|at| before.len() - at <= 24 && before.ends_with('>'));
+            if !reader {
+                continue;
+            }
+            let rest = &src[i + 2..];
             let Some(end) = rest.find('"') else { continue };
             let flag = &rest[..end];
             if !flag.starts_with("--") {

@@ -468,6 +468,11 @@ Flags, environment knobs, opening an existing data directory, marker files, and 
 
 **Rules and history:** [ADR-0024](adr/0024-boot-decision-counters-that-outlive-the-process.md), [BUG-0089](bugs/0089-a-failed-bring-up-is-not-fatal-and-its-reason-is-discarded.md), [BUG-0099](bugs/0099-node-env-accepts-a-name-no-seat-reads-and-says-nothing.md), [self-hosting.md](self-hosting.md)
 
+**Swept so far (2026-11-19).**
+
+- **A malformed flag value** fell back to the default without a word: 25 flags, among them `--min-replicas-to-write`, `--wal-fsync-ms` and `--lease-ttl-ms` ([BUG-0290](bugs/0290-a-flag-value-flint-server-could-not-parse-was-replaced-by-its-default-without-a-word.md)). `flag::<T>()` now refuses to start, status 2, naming the flag and value, as `reject_unknown_flags` does for an unknown name. The proxy's `parse_u64_knob` panics on a bad value, which also refuses to start; that is the intended behaviour, and its message is less legible.
+- **Still open:** `env_u64` (`FLINT_BG_JOBS=four` falls back without a word; it is in `flint-storage`, which should not end the process, so it wants a check at the server's start instead); opening a corrupt, half-written or newer-format data directory; SIGTERM with writes in flight.
+
 ## M. Operator tooling and the control-plane service
 
 **P3** · ≈ 15,000 lines · reviewer: operations tooling, Rust
