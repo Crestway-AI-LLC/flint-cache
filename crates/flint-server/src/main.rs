@@ -351,6 +351,39 @@ const NEEDS_RESEED: &str = "NEEDS_RESEED";
 #[cfg(feature = "rocks")]
 const FULLSYNC_INCOMPLETE: &str = "FULLSYNC_INCOMPLETE";
 
+/// Refuse a store RocksDB has initialised whose role row is gone (BUG-0291).
+///
+/// RocksDB reads a MANIFEST that lost records as one that ends where they
+/// begin, and a read-write open then deletes every SST nothing references:
+/// a seat whose MANIFEST was cut short opened empty, deleted the SSTs that
+/// held its data, found no role row and claimed (0,1). Every store that has
+/// started once holds a role row, since the first start writes it, so an
+/// initialised store without one has lost data. A read-only open deletes
+/// nothing; this one only looks, and a store that fails it is never opened
+/// for writing. A role row that cannot be read is left to the check after
+/// the open (BUG-0286), which reports it; so is a store this open cannot
+/// read at all, which the read-write open refuses with RocksDB's message.
+#[cfg(feature = "rocks")]
+fn refuse_a_store_that_lost_its_role(dir: &std::path::Path) -> std::io::Result<()> {
+    if !dir.join("CURRENT").exists() {
+        return Ok(());
+    }
+    let Ok(kv) = flint_storage::rocks::RocksKv::open_read_only(dir) else {
+        return Ok(());
+    };
+    match flint_storage::manifest::read_role_checked(&kv) {
+        Ok(None) => Err(std::io::Error::other(format!(
+            "the store at {} has been opened before but holds no role row: its MANIFEST \
+             may have lost records, and opening it for writing would delete the data files \
+             it no longer lists. Nothing was opened for writing; recover the store by hand or \
+             replace it from a healthy copy (if this seat never served, its first start was \
+             cut short: remove the directory) (BUG-0291)",
+            dir.display()
+        ))),
+        Ok(Some(_)) | Err(_) => Ok(()),
+    }
+}
+
 /// A start that finds [`FULLSYNC_INCOMPLETE`] in `dir` (BUG-0279). As a
 /// replica, the cut-off copy is discarded and the caller seeds afresh.
 /// Without `--replica-of` there is nothing to seed it from, so the start is
@@ -2553,6 +2586,8 @@ fn main() -> std::io::Result<()> {
             let dir_path = std::path::Path::new(&dir).to_path_buf();
             // BUG-0279: before anything reads the directory as a copy.
             discard_cut_off_full_sync(&dir_path, replica_of.is_some())?;
+            // BUG-0291: before anything opens it for writing.
+            refuse_a_store_that_lost_its_role(&dir_path)?;
             // The start of the rejoin, and the only marker that separates BOOT
             // from the catch-up that follows it. Without it the window between
             // a promotion and writes resuming is one number; with it, restart

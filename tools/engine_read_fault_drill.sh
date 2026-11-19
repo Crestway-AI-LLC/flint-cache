@@ -33,6 +33,12 @@
 # taking writes the slots' owners never saw. Asserts, on a third seat that
 # handed off 1,500 slots and whose first data block is overwritten:
 #   - it refuses to start, naming BUG-0287
+#
+# BUG-0291: a seat whose RocksDB MANIFEST was cut short opened an empty store,
+# its read-write open deleted the SSTs the MANIFEST no longer listed, and it
+# claimed (0,1). Asserts, on a fourth seat at (0,7) whose MANIFEST is cut to
+# half:
+#   - it refuses to start, naming BUG-0291, and its SST is still on disk
 set -u
 cd "$(dirname "$0")/.."
 . "$(dirname "$0")/lib/fleet.sh"
@@ -278,6 +284,35 @@ wait "$SEAT"; rc=$?
 grep -q 'BUG-0287' "$D/r.log" || { echo "FAIL: the seat exited $rc without saying why"; tail -3 "$D/r.log"; exit 1; }
 echo "  refused to start, status $rc: $(grep 'BUG-0287' "$D/r.log" | head -1 | cut -c1-110)"
 
+echo "== a seat at epoch (0,7) whose MANIFEST is cut to half (BUG-0291)"
+R="$D/mfst"
+role_start; fleet_wait_listen $P; fleet_wait_ping $P
+for i in $(seq 0 $((N - 1))); do echo "SET n:$i $((1000 + i))"; done | valkey-cli -p $P >/dev/null
+[ "$(rp cmd FLINTDEMOTE 0 5)" = "+OK demoted at (0,5)" ] && [ "$(rp cmd FLINTPROMOTE 0 7)" = "+OK promoted at (0,7)" ] \
+  || { echo "FAIL: could not take the seat to epoch (0,7)"; exit 1; }
+fleet_kill server; sleep 0.3
+role_start; fleet_wait_listen $P; fleet_wait_ping $P
+[ "$(rp cmd DBSIZE)" = ":$N" ] || { echo "FAIL: the control restart does not hold $N keys"; exit 1; }
+fleet_kill server; sleep 0.3
+SSTS=$(ls "$R"/*.sst 2>/dev/null | wc -l | tr -d ' ')
+[ "$SSTS" -ge 1 ] || { echo "FAIL: no SST to lose"; exit 1; }
+MF=$(ls "$R"/MANIFEST-* | head -1)
+python3 -c 'import os, sys; f = sys.argv[1]; os.truncate(f, os.path.getsize(f) // 2)' "$MF"
+role_start --replica-of 127.0.0.1:1
+for _ in $(seq 1 100); do kill -0 "$SEAT" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$SEAT" 2>/dev/null; then
+  fleet_wait_listen $P
+  echo "FAIL (BUG-0291): the seat started on a store that lost its MANIFEST's records:"
+  echo "  DBSIZE $(rp cmd DBSIZE), $(valkey-cli -p $P FLINTINFO | tr -d '\r' | grep -E '^role_epoch:'), SSTs left: $(ls "$R"/*.sst 2>/dev/null | wc -l | tr -d ' ') of $SSTS"
+  exit 1
+fi
+wait "$SEAT"; rc=$?
+grep -q 'BUG-0291' "$D/r.log" || { echo "FAIL: the seat exited $rc without saying why"; tail -3 "$D/r.log"; exit 1; }
+LEFT=$(ls "$R"/*.sst 2>/dev/null | wc -l | tr -d ' ')
+[ "$LEFT" = "$SSTS" ] || { echo "FAIL (BUG-0291): $((SSTS - LEFT)) of $SSTS SSTs were deleted"; exit 1; }
+echo "  refused to start, status $rc, all $SSTS SSTs kept: $(grep 'BUG-0291' "$D/r.log" | head -1 | cut -c1-90)"
+
 echo "PASS: a key the engine cannot read answers an error, never nil; no write lands over it, the GC"
 echo "      deletes only real orphans, and with the block repaired every key is intact (BUG-0284);"
-echo "      a seat that cannot read its role row (BUG-0286) or its slot records (BUG-0287) does not start."
+echo "      a seat that cannot read its role row (BUG-0286) or its slot records (BUG-0287), or whose"
+echo "      MANIFEST lost records (BUG-0291), does not start, and deletes nothing."
