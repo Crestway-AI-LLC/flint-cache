@@ -239,9 +239,22 @@ if len(during) < MIN_SAMPLES:
 # a floor because both are sub-millisecond and a ratio of two tiny numbers is
 # noise; 5 ms is far below anything O(N) would cost at this size.
 FLOOR = 0.005
+# ONE SAMPLE IS ONE SCHEDULING DECISION. In the full gate drills run side by
+# side, and one DEL was measured at 5.265 ms against 0.039 ms (gate b296,
+# 2026-12-10); alone on the same box the same build measured 0.15-0.24 ms five
+# times out of five. An O(N) delete is slow EVERY time, so a big arm over the
+# bar is built again and timed again, up to three tries in all, and judged by
+# its best: a scheduler stall cannot fail it three times, and N cannot pass it.
+trials = [big_del]
+while len(trials) < 3 and min(trials) > max(small_del * 10, FLOOR):
+    build("big:h", N)
+    t0 = time.perf_counter(); cmd("DEL", "big:h"); trials.append(time.perf_counter() - t0)
+if len(trials) > 1:
+    print("   DEL big:h timed again: " + ", ".join(f"{t*1000:.3f} ms" for t in trials))
+big_del = min(trials)
 if big_del > max(small_del * 10, FLOOR):
-    print(f"FAIL: DEL big:h took {big_del*1000:.3f} ms against {small_del*1000:.3f} ms "
-          f"for {N//SMALL}x fewer elements — the delete is scaling with N")
+    print(f"FAIL: DEL big:h took at best {big_del*1000:.3f} ms in {len(trials)} tries against "
+          f"{small_del*1000:.3f} ms for {N//SMALL}x fewer elements — the delete is scaling with N")
     sys.exit(1)
 if p99 > 0.100:
     print(f"FAIL: unrelated reads saw p99 {p99*1000:.1f} ms across the big delete and "

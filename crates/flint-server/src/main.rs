@@ -1768,6 +1768,36 @@ fn unpack_write_wait_peak(v: u64) -> (u64, u64, u64) {
 }
 
 #[cfg(all(test, feature = "rocks"))]
+mod fence_reads_role_checked_tests {
+    use flint_resp::Value;
+    use flint_storage::Kv;
+
+    /// `FLINTFENCE` vouches for an asker's copy against this node's own
+    /// epoch. A role row it cannot decode (BUG-0286's stand-in for one the
+    /// engine cannot read) was read as none, so every asker's epoch was at
+    /// or above it and the answer was "safe up to my latest seq". It cannot
+    /// vouch, and answers nil.
+    #[test]
+    fn flintfence_does_not_vouch_when_its_role_row_is_unreadable() {
+        let dir = std::env::temp_dir().join(format!("flint-fence-role-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kv = std::sync::Arc::new(flint_storage::rocks::RocksKv::open(&dir).expect("open"));
+        kv.put(b"user-row", b"v");
+        kv.put(flint_storage::manifest::ROLE_KEY, b"\x09not-a-role");
+        let rocks = Some(std::sync::Arc::clone(&kv));
+        assert_eq!(
+            super::flintfence(
+                &rocks,
+                &[b"FLINTFENCE".to_vec(), b"0".to_vec(), b"1".to_vec()]
+            ),
+            Value::Bulk(None),
+            "FLINTFENCE vouched for an epoch against a role row it could not read"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, feature = "rocks"))]
 mod lost_role_guard_tests {
     use flint_storage::Kv;
     use flint_storage::manifest::{self, Epoch, RESTORED_MARKER, Role, RoleClaim};
@@ -7040,11 +7070,22 @@ fn flintfollow(
     let Some(link) = REPLICA_LINK.get() else {
         return Value::Error("ERR FLINTFOLLOW: this node has no replication link".into());
     };
-    let mine = rocks
+    // Unreadable is not none: read as none, every target's epoch was at or
+    // above this node's, and it would follow a superseded lineage (review
+    // map area A).
+    let mine = match rocks
         .as_ref()
-        .and_then(|kv| manifest::read_role(kv.as_ref()))
-        .map(|c| c.epoch)
-        .unwrap_or(Epoch::ZERO);
+        .map(|kv| manifest::read_role_checked(kv.as_ref()))
+        .transpose()
+    {
+        Ok(claim) => claim.flatten().map(|c| c.epoch).unwrap_or(Epoch::ZERO),
+        Err(e) => {
+            return Value::Error(format!(
+                "ERR FLINTFOLLOW: this node's role row: {e}; it cannot know which lineage \
+                 is newer, so it does not re-point"
+            ));
+        }
+    };
     // Ask the target what it is, rather than trusting the caller.
     let info = match internal_call_once(addr, &[b"FLINTINFO"]) {
         Ok(Value::Bulk(Some(raw))) => String::from_utf8_lossy(&raw).into_owned(),
@@ -7149,9 +7190,16 @@ fn flintfence(rocks: &Option<RocksHandle>, args: &[Vec<u8>]) -> Value {
         generation,
         counter,
     };
-    let mine = manifest::read_role(kv.as_ref())
-        .map(|c| c.epoch)
-        .unwrap_or(Epoch::ZERO);
+    // A role row this node cannot read is no epoch to compare against:
+    // read as none, every asker's epoch was at or above it, and this node
+    // vouched for its whole timeline (review map area A). It cannot vouch.
+    let mine = match manifest::read_role_checked(kv.as_ref()) {
+        Ok(claim) => claim.map(|c| c.epoch).unwrap_or(Epoch::ZERO),
+        Err(e) => {
+            elog!("FLINTFENCE {since}: this node's role row: {e}; cannot vouch");
+            return Value::Bulk(None);
+        }
+    };
     if since >= mine {
         return Value::Integer(kv.latest_seq() as i64);
     }

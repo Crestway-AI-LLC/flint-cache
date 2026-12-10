@@ -148,6 +148,25 @@ def round_trip(label, want_receivers=True):
         expect = 2 + (1 if ch.startswith("chan:1") else 0)
         if want_receivers and n != expect:
             fail("%s: PUBLISH %s reached %r clients, expected %d" % (label, ch, n, expect))
+    # Read until every expected copy has come, then one quiet window more, so
+    # a duplicate still shows. Stopping at the first 0.3 s gap missed a copy
+    # that came later under the full gate's load (gate b296, 2026-12-10:
+    # "after restart: s1 pattern copies of chan:14: None", while PUBLISH had
+    # counted that subscriber; alone, five runs out of five passed). A copy
+    # that never comes still fails, at the deadline.
+    want1 = len(CH) + sum(1 for ch in CH if ch.startswith("chan:1"))
+    n1 = n2 = 0
+    deadline = time.time() + 5
+    while True:
+        for m in s1.messages(0.1):
+            key = (m[0], m[-2])
+            got1[key] = got1.get(key, 0) + 1
+            n1 += 1
+        for m in s2.messages(0.1):
+            got2[m[-2]] = got2.get(m[-2], 0) + 1
+            n2 += 1
+        if (n1 >= want1 and n2 >= len(CH)) or time.time() > deadline:
+            break
     for m in s1.messages():
         key = (m[0], m[-2])
         got1[key] = got1.get(key, 0) + 1
