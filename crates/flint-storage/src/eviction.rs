@@ -242,6 +242,24 @@ impl EvictionState {
         }
     }
 
+    /// Forget the marks in namespace `ns`, once a pass over all of its rows
+    /// has acted on them (BUG-0295). A mark left armed outlives the row it
+    /// named: the key's next value, written by a client after the eviction,
+    /// would be dropped by the next compaction too, and a set that only grows
+    /// reaches [`MAX_MARKS`] once in a seat's life, after which reclaim marks
+    /// nothing. A mark taken while the pass ran is forgotten with the rest;
+    /// losing a mark costs a cold key's residency until the policy offers it
+    /// again (see [`Self::set_evictable`]).
+    pub fn forget_marks_in(&self, ns: &[u8]) {
+        if self.marks_len.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.marks.write() {
+            g.retain(|k| crate::encoding::ns_of_envelope(k) != Some(ns));
+            self.marks_len.store(g.len(), Ordering::Relaxed);
+        }
+    }
+
     /// THE GUARD. Called by the compaction filter for every row it rewrites.
     ///
     /// Two independent conditions, and the namespace one is not delegated to

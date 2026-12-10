@@ -1,9 +1,9 @@
-# BUG-0293: an accept loop out of file descriptors spun a core and said nothing (OPEN)
+# BUG-0293: an accept loop out of file descriptors spun a core and said nothing (FIXED)
 
-**Status:** **OPEN, fix built, Linux measurement pending.** Found by the
-error-handling review's area N sweep of long-lived loops
-(`docs/error-handling-review.md`), 2026-12-10.
-**Severity:** medium (to be confirmed on Linux). A seat, proxy or control-plane
+**Status:** **FIXED 2026-12-10.** Found by the error-handling review's area N
+sweep of long-lived loops (`docs/error-handling-review.md`), and measured on
+Linux (AL2023 x86_64, c7i.xlarge), 2026-12-10.
+**Severity:** medium. A seat, proxy or control-plane
 seat that ran out of file descriptors kept its accept loop calling `accept`
 with no pause and no log line, while new clients waited unanswered in the
 backlog. A seat's descriptors are its connections plus RocksDB's open files,
@@ -31,8 +31,10 @@ single-seat listener), `flint-backup`'s proof listener, `flint-exporter`,
   60 answered `PING`, 60 waited, and the seat used **0%** CPU and logged
   nothing. macOS's `accept` does not fail that way, so this measures only the
   silence.
-- **Linux:** pending, `tools/accept_exhaustion_drill.sh` on the verify box,
-  against the binary before and after the fix.
+- **Linux, 2026-12-10,** `tools/accept_exhaustion_drill.sh` on a verify box
+  (AL2023 x86_64), the same seat and 120 clients, with `main.rs` before the
+  fix: idle, 0 CPU ticks in 3 s; out of descriptors, **300 ticks in 3 s at
+  HZ 100, one core flat out**, and nothing in the log.
 
 ## The fix
 
@@ -41,6 +43,12 @@ what it answers before the next: 5 ms after one failure, doubling to 1 s while
 they last. The first failure of a run is logged with its error, then one line
 every 10 s counts the failures since; the first success after a run says that
 accepting resumed. All nine loops use it.
+
+**Measured after the fix,** the same drill on the same box: out of
+descriptors, **1 tick in 3 s**; the log said `accepting a connection failed:
+Too many open files (os error 24); waiting before the next accept`; with the
+clients gone the seat answered `PONG` and logged `accepting connections again
+after 11 failures (BUG-0293)`.
 
 ## What it does not do
 

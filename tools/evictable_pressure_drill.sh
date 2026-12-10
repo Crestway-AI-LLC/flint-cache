@@ -136,7 +136,7 @@ echo "== filling 'cache' until the reclaim trigger engages"
 ENGAGED=0
 for round in $(seq 1 12); do
   fill cache c $(( (round - 1) * 500 )) 500 20 || break
-  [ "$(info reclaim_active)" = "1" ] && { ENGAGED=1; echo "   engaged after $(( round * 500 )) keys"; break; }
+  [ "$(info reclaim_active)" = "1" ] && { ENGAGED=1; WRITTEN=$(( round * 500 )); echo "   engaged after $WRITTEN keys"; break; }
 done
 # POSITIVE CONTROL on the premise. If the trigger never fired, everything below
 # would be asserting about a node under no pressure at all, and would pass most
@@ -194,4 +194,63 @@ print("   all 200 durable keys still readable")
 PYX
 [ $? -eq 0 ] || exit 1
 
-echo "PASS: the disk filled, eviction ran, rows left, and the durable namespace was untouched"
+echo "== a key written again after its eviction is kept (BUG-0295)"
+# The pressure goes, so nothing new is marked; then evicted keys are written
+# again and the namespace compacted. Before BUG-0295 the marks that evicted
+# them stayed armed for the seat's life, and this compaction dropped the new
+# values too.
+rm -f "$MNT/ballast"; sync 2>/dev/null || true
+for _ in $(seq 1 60); do [ "$(info reclaim_active)" = "0" ] && break; sleep 0.5; done
+[ "$(info reclaim_active)" = "0" ] || fail "reclaim stayed engaged with the ballast gone: disk_free_pct=$(info disk_free_pct)"
+python3 - "$PORT" "$WRITTEN" "$FLINT_DRILL_ROOT/flint-evpressure.rewritten" <<'PYX'
+import socket, sys
+port, written, out = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+def resp(a):
+    return ("*%d\r\n" % len(a)).encode() + b"".join(
+        ("$%d\r\n%s\r\n" % (len(x), x)).encode() for x in a)
+s = socket.create_connection(("127.0.0.1", port), timeout=30); s.settimeout(30)
+f = s.makefile("rb")
+def call(*a):
+    s.sendall(resp(list(a)))
+    line = f.readline()
+    if line.startswith(b"$") and not line.startswith(b"$-1"):
+        f.read(int(line[1:]) + 2)
+    return line
+call("FLINTNS", "cache")
+gone = [i for i in range(written) if call("GET", "c%d" % i).startswith(b"$-1")]
+if not gone:
+    sys.exit("FAIL: no cache key was missing, so eviction dropped nothing to write again")
+again = gone[:50]
+for i in again:
+    call("SET", "c%d" % i, "fresh")
+open(out, "w").write(" ".join(str(i) for i in again))
+print("   %d of %d cache keys were evicted; wrote %d of them again" % (len(gone), written, len(again)))
+PYX
+[ $? -eq 0 ] || exit 1
+[ "$(valkey-cli -p $PORT FLINTCOMPACT cache | tr -d '\r')" = "OK" ] || fail "FLINTCOMPACT cache"
+LOST=$(python3 - "$PORT" "$FLINT_DRILL_ROOT/flint-evpressure.rewritten" <<'PYX'
+import socket, sys
+port, ids = int(sys.argv[1]), open(sys.argv[2]).read().split()
+def resp(a):
+    return ("*%d\r\n" % len(a)).encode() + b"".join(
+        ("$%d\r\n%s\r\n" % (len(x), x)).encode() for x in a)
+s = socket.create_connection(("127.0.0.1", port), timeout=30); s.settimeout(30)
+f = s.makefile("rb")
+s.sendall(resp(["FLINTNS", "cache"])); f.readline()
+lost = 0
+for i in ids:
+    s.sendall(resp(["GET", "c" + i]))
+    line = f.readline()
+    if line.startswith(b"$-1"):
+        lost += 1
+    else:
+        f.read(int(line[1:]) + 2)
+print(lost)
+PYX
+)
+[ "$LOST" = "0" ] || fail "(BUG-0295) $LOST of the keys written again after their eviction were dropped by the next compaction; marked_now=$(evict_num marked_now)"
+[ "$(evict_num marked_now)" = "0" ] || fail "(BUG-0295) the compaction left $(evict_num marked_now) marks armed"
+echo "   every key written again survived the compaction; marked_now=0"
+
+echo "PASS: the disk filled, eviction ran, rows left, the durable namespace was untouched,"
+echo "      and a key written again after its eviction was kept (BUG-0295)"

@@ -491,6 +491,10 @@ impl RocksKv {
     /// leave the SSTs — the moment `ns_bytes` sees a delete-driven drop.
     /// Background compaction gets there eventually; this is the on-demand
     /// path (FLINTCOMPACT) for GC pressure and the metering drills.
+    ///
+    /// Every row of the namespace has been through the compaction filter
+    /// when it returns, so the eviction marks in it have been acted on, and
+    /// are forgotten (BUG-0295).
     pub fn compact_ns(&self, ns: &[u8]) {
         for cf in *b"MSZ" {
             let mut start = Vec::with_capacity(2 + ns.len());
@@ -501,6 +505,7 @@ impl RocksKv {
             end.extend_from_slice(&[0xff, 0xff, 0xff]);
             self.db.compact_range(Some(&start), Some(&end));
         }
+        self.eviction.forget_marks_in(ns);
     }
 
     /// Crate-internal handle for the replication module.
@@ -2564,6 +2569,65 @@ mod eviction_filter {
             kv.eviction().refused()
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mark is spent by the pass that acts on it (BUG-0295). Reclaim marks
+    /// a batch, `compact_ns` drops it, and the batch's marks must go with it:
+    /// a key the client writes again afterwards is the client's new value,
+    /// not a cold row, and a mark set that only grows reaches `MAX_MARKS`
+    /// once in a seat's life, after which reclaim marks nothing.
+    #[test]
+    fn a_mark_is_spent_by_the_compaction_that_acts_on_it() {
+        let dir = std::env::temp_dir().join(format!("flint-evspent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kv = RocksKv::open(&dir).expect("open");
+        kv.eviction().set_evictable(["cache"]);
+        let cache = StringStore::new(&kv, b"cache", crate::strings::system_clock);
+        cache
+            .set(1, b"k", b"v1", SetOptions::default())
+            .expect("set");
+        for (k, _) in kv.scan_prefix(&[Cf::Metadata as u8]) {
+            kv.eviction().mark(&k);
+        }
+        kv.compact_ns(b"cache");
+        // POSITIVE CONTROL: the mark was acted on.
+        assert_eq!(
+            cache.get(1, b"k"),
+            Ok(None),
+            "the marked row was not reclaimed"
+        );
+        assert_eq!(kv.eviction().marked(), 0, "the pass left its marks armed");
+
+        // The client writes the key again: a new value, which nothing marked.
+        cache
+            .set(1, b"k", b"v2", SetOptions::default())
+            .expect("set");
+        kv.compact_ns(b"cache");
+        assert_eq!(
+            cache.get(1, b"k"),
+            Ok(Some(b"v2".to_vec())),
+            "a value written after its key was evicted was dropped by a stale mark"
+        );
+
+        // A full batch, spent, leaves room for the next.
+        let row = |i: usize| {
+            let mut k = vec![Cf::Metadata as u8, 5];
+            k.extend_from_slice(b"cache");
+            k.extend_from_slice(&i.to_be_bytes());
+            k
+        };
+        for i in 0..crate::eviction::MAX_MARKS {
+            kv.eviction().mark(&row(i));
+        }
+        assert_eq!(kv.eviction().marked(), crate::eviction::MAX_MARKS);
+        kv.compact_ns(b"cache");
+        kv.eviction().mark(&row(crate::eviction::MAX_MARKS));
+        assert_eq!(
+            kv.eviction().marked(),
+            1,
+            "after a spent batch the mark set had no room: reclaim would mark nothing"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
