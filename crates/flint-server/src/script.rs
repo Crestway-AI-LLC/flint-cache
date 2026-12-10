@@ -16,7 +16,8 @@
 //! - **A time limit and a memory limit.** An instruction-count hook aborts a
 //!   script past its time limit, and once it has fired, `pcall`, `xpcall` and
 //!   `coroutine.resume` re-raise instead of catching, so a script cannot
-//!   swallow its own abort. The memory limit is the allocator's.
+//!   swallow its own abort. The memory limit is the allocator's, and a failed
+//!   allocation those three catch stops the script the same way (BUG-0292).
 //! - **Declared keys only.** Every `redis.call` runs through the caller's
 //!   `call`, which refuses a command touching any key outside `KEYS`
 //!   (`KeyGuard`).
@@ -209,6 +210,10 @@ struct Engine {
     failure: Rc<RefCell<Option<String>>>,
     pending: Rc<RefCell<Option<String>>>,
     dead: Rc<Cell<bool>>,
+    /// Set when `pcall`, `xpcall` or a coroutine caught a failed allocation
+    /// (BUG-0292): the script is stopped at the memory limit as if nothing
+    /// had caught it, and the state is dropped after the call, as `dead`'s is.
+    oom: Rc<Cell<bool>>,
     /// Set when a command answered `Abandon`. Stops the script as `dead`
     /// does, but the state is sound: the stop is an ordinary Lua error.
     abandon: Rc<Cell<bool>>,
@@ -246,6 +251,7 @@ impl Engine {
         // here, to the handler (uncaught) or to the `pcall` wrapper (caught).
         let pending: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let dead = Rc::new(Cell::new(false));
+        let oom = Rc::new(Cell::new(false));
         let abandon = Rc::new(Cell::new(false));
 
         // The error handler: Valkey's shape. It runs where the error was
@@ -255,7 +261,13 @@ impl Engine {
         let handler = {
             let failure = Rc::clone(&failure);
             let pending = Rc::clone(&pending);
+            let oom = Rc::clone(&oom);
             lua.create_function(move |lua, err: LuaValue| {
+                // A failed allocation `coroutine.wrap` passed on, which Lua
+                // raises as a plain error with the script's line (BUG-0292).
+                if matches!(&err, LuaValue::String(s) if names_a_failed_allocation(&s.as_bytes())) {
+                    oom.set(true);
+                }
                 let line = script_line(lua);
                 let raised = pending.borrow_mut().take();
                 let text = match &err {
@@ -282,8 +294,16 @@ impl Engine {
         };
         let is_dead = {
             let dead = Rc::clone(&dead);
+            let oom = Rc::clone(&oom);
             let abandon = Rc::clone(&abandon);
-            lua.create_function(move |_, ()| Ok(dead.get() || abandon.get()))?
+            lua.create_function(move |_, ()| Ok(dead.get() || oom.get() || abandon.get()))?
+        };
+        let out_of_memory = {
+            let oom = Rc::clone(&oom);
+            lua.create_function(move |_, ()| {
+                oom.set(true);
+                Ok(())
+            })?
         };
 
         let redis = lua.create_table()?;
@@ -354,7 +374,7 @@ impl Engine {
         lua.load(PRELUDE)
             .set_name("=flint")
             .set_mode(ChunkMode::Text)
-            .call::<()>((take_pending, is_dead, stand_ins))?;
+            .call::<()>((take_pending, is_dead, stand_ins, out_of_memory))?;
         Ok(Engine {
             lua,
             ns: ns.to_vec(),
@@ -365,6 +385,7 @@ impl Engine {
             failure,
             pending,
             dead,
+            oom,
             abandon,
             compiled: HashMap::new(),
             uses: 0,
@@ -472,6 +493,7 @@ fn execute(
     engine.failure.borrow_mut().take();
     engine.pending.borrow_mut().take();
     engine.dead.set(false);
+    engine.oom.set(false);
     engine.abandon.set(false);
     // A script may have stopped the collector; garbage from earlier scripts
     // must not count against this one's memory, and Lua 5.1 collects
@@ -503,6 +525,7 @@ fn execute(
     // callback is the state's, whichever thread runs it.
     {
         let dead = Rc::clone(&engine.dead);
+        let oom = Rc::clone(&engine.oom);
         let abandon = Rc::clone(&engine.abandon);
         let started = Instant::now();
         let limit = limits.time;
@@ -511,6 +534,8 @@ fn execute(
             move |_, _| {
                 if abandon.get() {
                     Err(mlua::Error::runtime("the script was abandoned"))
+                } else if oom.get() {
+                    Err(mlua::Error::runtime("the script's memory limit"))
                 } else if dead.get() || started.elapsed() > limit {
                     dead.set(true);
                     Err(mlua::Error::runtime("the script's time limit"))
@@ -573,23 +598,31 @@ fn execute(
             abandoned: false,
         });
     }
-    let reply = if engine.dead.get() {
-        Value::Error(format!(
-            "ERR the script ran past Flint's time limit of {} ms and was stopped; \
-             nothing it wrote was kept",
-            limits.time.as_millis()
-        ))
-    } else if let Some(text) = engine.failure.borrow_mut().take() {
-        Value::Error(text)
-    } else {
-        // Lua calls no handler for a memory error; nothing else reaches
-        // here without one.
+    let out_of_memory = || {
         engine.dead.set(true);
         Value::Error(format!(
             "ERR the script ran past Flint's memory limit of {} MiB and was stopped; \
              nothing it wrote was kept",
             limits.memory_bytes >> 20
         ))
+    };
+    let reply = if engine.dead.get() {
+        Value::Error(format!(
+            "ERR the script ran past Flint's time limit of {} ms and was stopped; \
+             nothing it wrote was kept",
+            limits.time.as_millis()
+        ))
+    } else if engine.oom.get() {
+        // Caught, and re-raised by the wrapper that caught it (BUG-0292):
+        // the handler saw that re-raise, so its text is not the reply.
+        engine.failure.borrow_mut().take();
+        out_of_memory()
+    } else if let Some(text) = engine.failure.borrow_mut().take() {
+        Value::Error(text)
+    } else {
+        // Lua calls no handler for a memory error; nothing else reaches
+        // here without one.
+        out_of_memory()
     };
     Ok(Outcome {
         reply,
@@ -599,21 +632,43 @@ fn execute(
     })
 }
 
+/// Lua 5.1's message for a failed allocation, as `pcall` catches it or as
+/// `coroutine.wrap` passes it on, after the line it was raised at.
+fn names_a_failed_allocation(text: &[u8]) -> bool {
+    text == b"not enough memory" || text.ends_with(b": not enough memory")
+}
+
 /// Lua, run once when a state is built, with `take_pending` and `is_dead`
 /// as its arguments. Everything it defines closes over locals the script
 /// cannot reach: the `debug` library is not loaded, so upvalues stay
 /// private. `redis.call` and `redis.pcall` are not here: they borrow each
 /// call's store, and are put into `redis` for the call alone.
 const PRELUDE: &str = r#"
-local take_pending, is_dead, protected = ...
+local take_pending, is_dead, protected, out_of_memory = ...
 local error, type, rawget, tostring, pairs, ipairs = error, type, rawget, tostring, pairs, ipairs
 local setmetatable, getmetatable = setmetatable, getmetatable
 local rawpcall, rawxpcall, coresume, raw_rawset = pcall, xpcall, coroutine.resume, rawset
+local find = string.find
 
 -- After the time limit fires, nothing may catch it.
 local function live(...)
   if is_dead() then error("the script's time limit", 0) end
   return ...
+end
+-- Lua 5.1 lets pcall, xpcall and coroutine.resume catch a failed allocation,
+-- calls no xpcall handler for it, and gives it a fixed message, which
+-- coroutine.wrap passes on after the line it was raised at. Caught, it stops
+-- the script as an uncaught one does (BUG-0292). A script's own error with
+-- that message is stopped the same way: the two cannot be told apart here.
+-- (`names_a_failed_allocation` is this test's twin.)
+local function allocated(ok, ...)
+  local e = ...
+  if not ok and type(e) == "string"
+    and (e == "not enough memory" or find(e, ": not enough memory$") ~= nil) then
+    out_of_memory()
+    error("not enough memory", 0)
+  end
+  return ok, ...
 end
 -- A redis.call error caught by pcall is its message, as in Redis 7.
 local function unwrap(ok, ...)
@@ -665,7 +720,7 @@ local function readonly(t)
 end
 local co = {}
 for k, v in pairs(coroutine) do co[k] = v end
-co.resume = function(...) return live(unwrap(coresume(...))) end
+co.resume = function(...) return live(unwrap(allocated(coresume(...)))) end
 -- Stand-ins come and go with `cjson.new`, so they are held weakly.
 setmetatable(protected, { __mode = "k" })
 -- lua-cjson's `new` makes another module; here each is another read-only
@@ -678,8 +733,8 @@ end
 -- Valkey's name for `redis`, which its scripts may use (`server.call`).
 raw_rawset(_G, "server", rawget(_G, "redis"))
 raw_rawset(_G, "coroutine", readonly(co))
-raw_rawset(_G, "pcall", function(...) return live(unwrap(rawpcall(...))) end)
-raw_rawset(_G, "xpcall", function(...) return live(discard(rawxpcall(...))) end)
+raw_rawset(_G, "pcall", function(...) return live(unwrap(allocated(rawpcall(...)))) end)
+raw_rawset(_G, "xpcall", function(...) return live(discard(allocated(rawxpcall(...)))) end)
 -- Valkey marks the real tables read-only in its patched Lua, so a script
 -- that lists one sees its functions (BUG-0247). These walk a stand-in as the
 -- table behind it, and never hand the script that table: `pairs` answers the

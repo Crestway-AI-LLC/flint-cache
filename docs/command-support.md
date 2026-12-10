@@ -1007,10 +1007,12 @@ by the conformance corpus. What Flint adds is the frame around a script:
   succeeded, and its writes are kept.
 - **Limits.** A script is stopped at 50 ms of run time or 64 MiB of Lua
   memory (`--script-time-limit-ms`, `--script-memory-limit-mb` on the seat),
-  and answers an error saying which; nothing it wrote is kept. The time
-  limit stops a loop wherever it hides, in a `pcall`, an `xpcall` or a
-  coroutine. `SCRIPT KILL` answers `NOTBUSY`: the limit does its job, and a
-  script holds its keys' write locks only while it runs.
+  and answers an error saying which; nothing it wrote is kept. Both limits
+  stop a script wherever it hides, in a `pcall`, an `xpcall` or a
+  coroutine: neither can be caught (BUG-0292). A script's own error whose
+  text is `not enough memory` is taken for the memory limit when caught.
+  `SCRIPT KILL` answers `NOTBUSY`: the limit does its job, and a script
+  holds its keys' write locks only while it runs.
 - **The sandbox.** The base, `table`, `string` and `math` libraries, and
   `redis`: `call`, `pcall`, `error_reply`, `status_reply`, `sha1hex`, `log`
   (a no-op), `setresp(2)`, `replicate_commands`, `set_repl`,

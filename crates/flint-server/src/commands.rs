@@ -7997,17 +7997,42 @@ mod tests {
                 "{body} kept a write"
             );
         }
-        let reply = ev(&[
-            "EVAL",
-            "redis.call('set', KEYS[1], 'x') return #string.rep('x', 2^30)",
-            "1",
-            "{l}m",
-        ]);
-        assert!(
-            matches!(&reply, Value::Error(e) if e.contains("memory limit")),
-            "{reply:?}"
+        // Lua 5.1 lets `pcall`, `xpcall` and a coroutine catch a failed
+        // allocation; until BUG-0292 each of these went on and kept `x`.
+        for body in [
+            "return #string.rep('x', 2^30)",
+            "local ok = pcall(string.rep, 'x', 2^30) redis.call('set', KEYS[1], 'after')",
+            "local ok = pcall(function() return string.rep('x', 2^30) end) return 1",
+            "xpcall(function() return string.rep('x', 2^30) end, function(e) return e end)",
+            "coroutine.resume(coroutine.create(function() return string.rep('x', 2^30) end))",
+            "pcall(coroutine.wrap(function() return string.rep('x', 2^30) end))",
+            "coroutine.wrap(function() return string.rep('x', 2^30) end)()",
+            "pcall(function() coroutine.wrap(function() return string.rep('x', 2^30) end)() end)",
+            "pcall(pcall, string.rep, 'x', 2^30) return 1",
+        ] {
+            let text = format!("redis.call('set', KEYS[1], 'x') {body}");
+            let reply = ev(&["EVAL", &text, "1", "{l}m"]);
+            assert!(
+                matches!(&reply, Value::Error(e) if e.contains("memory limit of 64 MiB")),
+                "{body}: {reply:?}"
+            );
+            assert_eq!(
+                ev(&["EXISTS", "{l}m"]),
+                Value::Integer(0),
+                "{body} kept a write"
+            );
+        }
+        // An error the script raises and catches itself is its own business.
+        assert_eq!(
+            ev(&[
+                "EVAL",
+                "local ok, e = pcall(error, 'mine', 0) redis.call('set', KEYS[1], e) return e",
+                "1",
+                "{l}m",
+            ]),
+            Value::Bulk(Some(b"mine".to_vec()))
         );
-        assert_eq!(ev(&["EXISTS", "{l}m"]), Value::Integer(0));
+        assert_eq!(ev(&["GET", "{l}m"]), Value::Bulk(Some(b"mine".to_vec())));
     }
 
     /// An uncaught error discards the script's writes; an error REPLY is a
