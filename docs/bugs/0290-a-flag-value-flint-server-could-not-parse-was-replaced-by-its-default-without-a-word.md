@@ -54,8 +54,8 @@ started, with wal_fsync_ms:500 ``.
 
 - **A seat whose inventory carries such a value now does not start** where it
   started on the default. That is the point, and the log says which flag.
-- **Environment knobs read through `env_u64`** (`FLINT_BG_JOBS=four`) still
-  fall back without a word; they are read in `flint-storage`, a library that
-  should not end the process. Open in the review map.
+- **Environment knobs read through `env_u64`** (`FLINT_BG_JOBS=four`) fell
+  back without a word too, until [BUG-0294](0294-an-engine-knob-set-in-the-environment-that-did-not-parse-was-ignored-without-a-word.md)
+  made the seat check them at its start.
 - **The proxy's knobs** (`parse_u64_knob`) panic on a bad value, which also
   refuses to start, less legibly. Unchanged.

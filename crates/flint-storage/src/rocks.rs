@@ -274,7 +274,32 @@ fn archive_size_limit_mb(wal_ttl_seconds: u64, wal_size_limit_mb: u64) -> u64 {
 /// the type rather than the unit: two of the three knobs are megabytes and one
 /// is seconds, and a name that says MB would be wrong a third of the time.
 fn env_u64(key: &str) -> Option<u64> {
+    debug_assert!(ENV_KNOBS.contains(&key), "{key} is not in ENV_KNOBS");
     std::env::var(key).ok().and_then(|v| v.parse().ok())
+}
+
+/// Every environment knob the engine reads through `env_u64`
+/// (`every_env_knob_is_listed` holds the list to the reads).
+pub const ENV_KNOBS: [&str; 7] = [
+    "FLINT_MANIFEST_MAX_MB",
+    "FLINT_LEVEL_BASE_MB",
+    "FLINT_WRITE_BUFFER_MB",
+    "FLINT_STATS_DUMP_SEC",
+    "FLINT_ROCKS_STATS",
+    "FLINT_BG_JOBS",
+    "FLINT_SUBCOMPACTIONS",
+];
+
+/// The first engine knob that is set to something other than a whole
+/// number, and its value (BUG-0294). `env_u64` reads such a value as unset,
+/// so the knob would be ignored without a word; a seat calls this before it
+/// opens the store, and refuses to start on an answer.
+pub fn malformed_env_knob() -> Option<(&'static str, String)> {
+    ENV_KNOBS.iter().find_map(|&k| match std::env::var(k) {
+        Ok(v) if v.parse::<u64>().is_err() => Some((k, v)),
+        Err(std::env::VarError::NotUnicode(_)) => Some((k, "(not UTF-8)".to_string())),
+        _ => None,
+    })
 }
 
 impl RocksKv {
@@ -3258,5 +3283,30 @@ mod archive_ttl_tests {
         );
         let _ = std::fs::remove_dir_all(&control);
         let _ = std::fs::remove_dir_all(&fixed);
+    }
+}
+
+#[cfg(test)]
+mod env_knob_tests {
+    /// Every read through `env_u64` in this file names a knob in `ENV_KNOBS`,
+    /// so `malformed_env_knob` checks every knob a seat reads (BUG-0294).
+    #[test]
+    fn every_env_knob_is_listed() {
+        let src = include_str!("rocks.rs");
+        let needle = concat!("env_u64", "(\"");
+        let read: Vec<&str> = src
+            .match_indices(needle)
+            .map(|(i, _)| {
+                let rest = &src[i + needle.len()..];
+                &rest[..rest.find('"').unwrap_or(0)]
+            })
+            .collect();
+        assert!(read.len() >= 7, "found only {read:?}");
+        for k in read {
+            assert!(
+                super::ENV_KNOBS.contains(&k),
+                "{k} is read but not in ENV_KNOBS"
+            );
+        }
     }
 }

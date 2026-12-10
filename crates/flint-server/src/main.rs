@@ -2381,6 +2381,16 @@ fn main() -> std::io::Result<()> {
     }
     // The general fix, now that the caller side is enumerated (BUG-0034).
     reject_unknown_flags();
+    // The engine's environment knobs, as `flag` treats a flag's value
+    // (BUG-0294): one that does not parse would be ignored without a word.
+    #[cfg(feature = "rocks")]
+    if let Some((knob, value)) = flint_storage::rocks::malformed_env_knob() {
+        elog!(
+            "flint-server: `{knob}={value}`: the value is not a whole number; nothing was started"
+        );
+        elog!("             unset it, or give it a plain number (BUG-0294)");
+        hard_exit(2);
+    }
     // ADR-0014 D2: the drift check needs to know how long this seat has
     // been up, to tell real divergence from a node mid-roll.
     heat::mark_process_start();

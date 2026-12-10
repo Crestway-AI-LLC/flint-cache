@@ -9,8 +9,11 @@
 # Asserts, one start each:
 #   - a malformed value for each of six flags ends the process with status 2,
 #     and the log names the flag and the value
+#   - BUG-0294: FLINT_BG_JOBS=six (an engine knob read from the environment)
+#     ends the process with status 2, naming it
 #   - the control: the same flags with valid values start, and FLINTINFO
-#     reports the values given, not the defaults
+#     reports the values given, not the defaults; FLINT_BG_JOBS=6 reaches
+#     RocksDB's OPTIONS file
 set -u
 cd "$(dirname "$0")/.."
 . "$(dirname "$0")/lib/fleet.sh"
@@ -49,9 +52,23 @@ for spec in "--wal-fsync-ms 50O" "--min-replicas-to-write one" "--disk-min-free-
   echo "  $spec: exit 2, $(grep -F -- "$1 $2" "$D/s.log" | head -1 | cut -c1-90)"
 done
 
-echo "== the control: the same flags with valid values start, as given"
+echo "== a malformed engine knob in the environment refuses to start (BUG-0294)"
 rm -rf "$D/db"
-$B --engine rocks --data-dir "$D/db" --port $P --wal-fsync-ms 250 --min-replicas-to-write 1 \
+FLINT_BG_JOBS=six $B --engine rocks --data-dir "$D/db" --port $P >"$D/s.log" 2>&1 &
+SEAT=$!
+for _ in $(seq 1 100); do kill -0 $SEAT 2>/dev/null || break; sleep 0.1; done
+if kill -0 $SEAT 2>/dev/null; then
+  echo "FAIL (BUG-0294): FLINT_BG_JOBS=six started, with RocksDB's $(grep -h 'max_background_jobs=' "$D"/db/OPTIONS-* 2>/dev/null | tr -d ' ' | head -1)"
+  exit 1
+fi
+wait $SEAT; rc=$?
+[ "$rc" = 2 ] || { echo "FAIL: FLINT_BG_JOBS=six exited $rc, not 2"; tail -2 "$D/s.log"; exit 1; }
+grep -qF 'FLINT_BG_JOBS=six' "$D/s.log" || { echo "FAIL: FLINT_BG_JOBS=six exited 2 without naming it"; tail -2 "$D/s.log"; exit 1; }
+echo "  FLINT_BG_JOBS=six: exit 2, $(grep -F 'FLINT_BG_JOBS=six' "$D/s.log" | head -1 | cut -c1-90)"
+
+echo "== the control: the same flags and knob with valid values start, as given"
+rm -rf "$D/db"
+FLINT_BG_JOBS=6 $B --engine rocks --data-dir "$D/db" --port $P --wal-fsync-ms 250 --min-replicas-to-write 1 \
   --disk-min-free-pct 7 2>"$D/s.log" &
 fleet_wait_listen $P; fleet_wait_ping $P
 INFO=$(valkey-cli -p $P FLINTINFO | tr -d '\r')
@@ -59,6 +76,8 @@ for want in wal_fsync_ms:250 min_replicas_to_write:1; do
   printf '%s\n' "$INFO" | grep -qx "$want" || { echo "FAIL: FLINTINFO lacks $want: $(printf '%s\n' "$INFO" | grep -E "^${want%%:*}:")"; exit 1; }
 done
 echo "  wal_fsync_ms:250 min_replicas_to_write:1"
+grep -hq 'max_background_jobs=6' "$D"/db/OPTIONS-* || { echo "FAIL: FLINT_BG_JOBS=6 did not reach RocksDB: $(grep -h 'max_background_jobs=' "$D"/db/OPTIONS-* | head -1)"; exit 1; }
+echo "  RocksDB max_background_jobs=6"
 
-echo "PASS: a flag value that does not parse refuses to start, naming it, and a valid one is"
-echo "      used as given (BUG-0290)."
+echo "PASS: a flag value or engine knob that does not parse refuses to start, naming it,"
+echo "      and a valid one is used as given (BUG-0290, BUG-0294)."
