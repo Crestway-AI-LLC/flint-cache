@@ -220,9 +220,19 @@ async fn serve_rpc(
     listener: TcpListener,
     tls: Option<Arc<flint_tls::ReloadableServerConfig>>,
 ) {
+    let mut accepts = flint_log::AcceptFailures::new("flint-controlplane raft");
     loop {
-        let Ok((sock, _)) = listener.accept().await else {
-            continue;
+        let (sock, _) = match listener.accept().await {
+            Ok(pair) => {
+                accepts.accepted();
+                pair
+            }
+            // Out of descriptors, accept fails at once and the connection
+            // stays queued: wait rather than spin this runtime (BUG-0293).
+            Err(e) => {
+                tokio::time::sleep(accepts.failed(&e)).await;
+                continue;
+            }
         };
         let raft = raft.clone();
         // Snapshot per accept: a rotated leaf serves the next connection.
@@ -528,9 +538,19 @@ pub async fn run_client(
             "plaintext"
         }
     );
+    let mut accepts = flint_log::AcceptFailures::new("flint-controlplane client");
     loop {
-        let Ok((sock, _)) = listener.accept().await else {
-            continue;
+        let (sock, _) = match listener.accept().await {
+            Ok(pair) => {
+                accepts.accepted();
+                pair
+            }
+            // Out of descriptors, accept fails at once and the connection
+            // stays queued: wait rather than spin this runtime (BUG-0293).
+            Err(e) => {
+                tokio::time::sleep(accepts.failed(&e)).await;
+                continue;
+            }
         };
         let ha = Arc::clone(&ha);
         // Snapshot per accept (rotated leaf serves the next connection).

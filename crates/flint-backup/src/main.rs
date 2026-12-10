@@ -1210,8 +1210,20 @@ fn status_listener(
     );
     let build = flint_build::version(env!("CARGO_PKG_VERSION"));
     std::thread::spawn(move || {
+        let mut accepts = flint_log::AcceptFailures::new("flint-backup");
         for conn in listener.incoming() {
-            let Ok(tcp) = conn else { continue };
+            let tcp = match conn {
+                Ok(s) => {
+                    accepts.accepted();
+                    s
+                }
+                // Out of descriptors, accept fails at once and the connection
+                // stays queued: wait rather than spin a core (BUG-0293).
+                Err(e) => {
+                    std::thread::sleep(accepts.failed(&e));
+                    continue;
+                }
+            };
             let cfg = tls.as_ref().and_then(|r| r.current());
             let (shown, proofs, build) = (shown.clone(), proofs.clone(), build.clone());
             std::thread::spawn(move || {

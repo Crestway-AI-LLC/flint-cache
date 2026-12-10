@@ -6800,8 +6800,20 @@ fn main() -> std::io::Result<()> {
     // connection and holds no per-connection state, so it needs none of the
     // machinery above.
     let mut next = 0usize;
+    let mut accepts = flint_log::AcceptFailures::new("flint-proxy");
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+        let mut stream = match stream {
+            Ok(s) => {
+                accepts.accepted();
+                s
+            }
+            // Out of descriptors, accept fails at once and the connection
+            // stays queued: wait rather than spin a core (BUG-0293).
+            Err(e) => {
+                std::thread::sleep(accepts.failed(&e));
+                continue;
+            }
+        };
         // Admission control: reserve a slot with fetch_add, roll back and shed
         // if it put us over the cap (nothing is dispatched for a shed).
         topo.stat_conns_total.fetch_add(1, Ordering::Relaxed);

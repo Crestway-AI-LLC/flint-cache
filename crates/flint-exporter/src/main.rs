@@ -257,8 +257,20 @@ fn main() {
         backups.len(),
         tls.is_some()
     );
+    let mut accepts = flint_log::AcceptFailures::new("flint-exporter");
     for stream in listener.incoming() {
-        let Ok(mut s) = stream else { continue };
+        let mut s = match stream {
+            Ok(s) => {
+                accepts.accepted();
+                s
+            }
+            // Out of descriptors, accept fails at once and the connection
+            // stays queued: wait rather than spin a core (BUG-0293).
+            Err(e) => {
+                std::thread::sleep(accepts.failed(&e));
+                continue;
+            }
+        };
         let mut buf = [0u8; 1024];
         let _ = s.read(&mut buf); // consume the request line (any path -> metrics)
         let body = render(&nodes, &proxies, &coprocs, &backups, &tls, &admin);

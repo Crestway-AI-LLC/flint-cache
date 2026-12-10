@@ -3870,8 +3870,20 @@ fn main() -> std::io::Result<()> {
     let _ = loading_acceptor.join();
     listener.set_nonblocking(false)?;
     elog!("flint-server serving on {bind}:{port}");
+    let mut accepts = flint_log::AcceptFailures::new("flint-server");
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        let stream = match stream {
+            Ok(s) => {
+                accepts.accepted();
+                s
+            }
+            // Out of descriptors, accept fails at once and the connection
+            // stays queued: wait rather than spin a core (BUG-0293).
+            Err(e) => {
+                std::thread::sleep(accepts.failed(&e));
+                continue;
+            }
+        };
         // Nagle OFF, or a pipelining client pays a delayed ACK per round trip.
         //
         // The node reads 16 KiB at a time and answers each read, so a client
@@ -4155,14 +4167,23 @@ fn accept_while_loading(
     listener: &TcpListener,
     tls: Option<&Arc<flint_tls::ReloadableServerConfig>>,
 ) {
+    let mut accepts = flint_log::AcceptFailures::new("flint-server (loading)");
     while LOADING.load(Ordering::SeqCst) {
         let (stream, _) = match listener.accept() {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                accepts.accepted();
+                pair
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 continue;
             }
-            Err(_) => continue,
+            // Out of descriptors, accept fails at once and the connection
+            // stays queued: wait rather than spin a core (BUG-0293).
+            Err(e) => {
+                std::thread::sleep(accepts.failed(&e));
+                continue;
+            }
         };
         // A socket accepted from a non-blocking listener inherits O_NONBLOCK
         // on the BSDs (macOS included) and does not on Linux. Say which one

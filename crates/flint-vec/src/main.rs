@@ -384,7 +384,20 @@ fn main() {
         });
     }
 
-    for conn in listener.incoming().flatten() {
+    let mut accepts = flint_log::AcceptFailures::new("flint-vec");
+    for conn in listener.incoming() {
+        let conn = match conn {
+            Ok(s) => {
+                accepts.accepted();
+                s
+            }
+            // Out of descriptors, accept fails at once and the connection
+            // stays queued: wait rather than spin a core (BUG-0293).
+            Err(e) => {
+                std::thread::sleep(accepts.failed(&e));
+                continue;
+            }
+        };
         let (store, loads, tls) = (store.clone(), loads.clone(), tls.clone());
         std::thread::spawn(move || serve(conn, store, loads, tls));
     }

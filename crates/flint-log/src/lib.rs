@@ -65,6 +65,89 @@ pub fn stdout_line(line: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
+/// A listener's failed accepts: what to log and how long to wait (BUG-0293).
+///
+/// `accept` fails at once, and leaves the connection queued, when the
+/// process is out of file descriptors (`EMFILE`, `ENFILE`) or the kernel out
+/// of buffers. An accept loop that answers a failure with `continue` calls
+/// it again at once, and spins a core for as long as the shortage lasts,
+/// with no line saying why new connections go unanswered.
+///
+/// A loop calls [`AcceptFailures::failed`] on each failure and waits what it
+/// returns before accepting again: 5 ms after one failure, doubling to 1 s
+/// while they last, as Go's `net/http` server waits. The first failure of a
+/// run is logged with its error, and while the run lasts one line every
+/// 10 s counts the failures since; [`AcceptFailures::accepted`] ends the run.
+/// A single failure (a client that reset before its accept) costs 5 ms.
+pub struct AcceptFailures {
+    who: &'static str,
+    streak: u32,
+    unlogged: u64,
+    logged_at: Option<std::time::Instant>,
+}
+
+impl AcceptFailures {
+    /// For the listener `who` names in its log lines (`"flint-server"`,
+    /// `"flint-controlplane raft"`).
+    pub fn new(who: &'static str) -> Self {
+        Self {
+            who,
+            streak: 0,
+            unlogged: 0,
+            logged_at: None,
+        }
+    }
+
+    /// An accept failed with `e`: log it if it is due, and answer how long
+    /// to wait before the next accept.
+    pub fn failed(&mut self, e: &std::io::Error) -> std::time::Duration {
+        const MIN: std::time::Duration = std::time::Duration::from_millis(5);
+        const MAX: std::time::Duration = std::time::Duration::from_secs(1);
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+        self.streak = self.streak.saturating_add(1);
+        self.unlogged += 1;
+        let due = match self.logged_at {
+            None => true,
+            Some(at) => at.elapsed() >= EVERY,
+        };
+        if due {
+            if self.streak == 1 {
+                crate::elog!(
+                    "{}: accepting a connection failed: {e}; waiting before the next \
+                     accept (BUG-0293)",
+                    self.who
+                );
+            } else {
+                crate::elog!(
+                    "{}: accepting a connection still fails: {e} ({} failures in a row, \
+                     {} since the last line); new connections wait in the backlog \
+                     (BUG-0293)",
+                    self.who,
+                    self.streak,
+                    self.unlogged
+                );
+            }
+            self.unlogged = 0;
+            self.logged_at = Some(std::time::Instant::now());
+        }
+        MIN.saturating_mul(1 << (self.streak - 1).min(8)).min(MAX)
+    }
+
+    /// An accept succeeded: a later failure starts a new run.
+    pub fn accepted(&mut self) {
+        if self.streak > 1 {
+            crate::elog!(
+                "{}: accepting connections again after {} failures (BUG-0293)",
+                self.who,
+                self.streak
+            );
+        }
+        self.streak = 0;
+        self.unlogged = 0;
+        self.logged_at = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A write to a pipe whose reader is gone fails (`EPIPE`), as a write to
@@ -112,5 +195,22 @@ mod tests {
         crate::elog!("plain");
         crate::elog!("{n} and {}", n + 1);
         crate::olog!("{n:>4}|{:?}", "x");
+    }
+
+    /// A run of failures waits 5 ms, then twice as long each time up to 1 s;
+    /// a success starts the next run at 5 ms again (BUG-0293).
+    #[test]
+    fn failed_accepts_back_off_and_a_success_resets_them() {
+        use std::time::Duration;
+        let e = std::io::Error::from_raw_os_error(24); // EMFILE
+        let mut f = crate::AcceptFailures::new("test");
+        let waits: Vec<Duration> = (0..12).map(|_| f.failed(&e)).collect();
+        assert_eq!(waits[0], Duration::from_millis(5));
+        assert_eq!(waits[1], Duration::from_millis(10));
+        assert_eq!(waits[7], Duration::from_millis(640));
+        assert_eq!(waits[8], Duration::from_secs(1));
+        assert_eq!(waits[11], Duration::from_secs(1));
+        f.accepted();
+        assert_eq!(f.failed(&e), Duration::from_millis(5));
     }
 }

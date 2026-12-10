@@ -1845,8 +1845,20 @@ fn main() -> std::io::Result<()> {
             "plaintext"
         }
     );
+    let mut accepts = flint_log::AcceptFailures::new("flint-controlplane");
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        let stream = match stream {
+            Ok(s) => {
+                accepts.accepted();
+                s
+            }
+            // Out of descriptors, accept fails at once and the connection
+            // stays queued: wait rather than spin a core (BUG-0293).
+            Err(e) => {
+                std::thread::sleep(accepts.failed(&e));
+                continue;
+            }
+        };
         let shared = Arc::clone(&shared);
         // Snapshot per accept: a rotated leaf serves the next connection.
         let internal_tls = internal_tls.as_ref().and_then(|r| r.current());
