@@ -188,11 +188,20 @@ fleet_kill server; sleep 0.4
 $BK restore --from "$D/sets/$SET" --into "$D/restored" | sed 's/^/  /' || { echo "FAIL: restore refused an intact set"; exit 1; }
 grep -q 'pair0' <<<"$(ls "$D/restored")" || { echo "FAIL: no pair0 in the restore"; exit 1; }
 [ -f "$D/restored/cp-state" ] || { echo "FAIL: cp-state missing from the restore"; exit 1; }
+# BUG-0291: a seat refuses an initialised store with no role row, which is
+# what the scrub leaves; the restore says why with a file beside each store.
+for p in pair0 pair1; do
+  [ -f "$D/restored/$p/FLINT-RESTORED" ] || { echo "FAIL: $p has no FLINT-RESTORED marker; a seat would refuse it"; exit 1; }
+done
 
 $B --port 6954 --engine rocks --data-dir "$D/restored/pair0" 2>"$D/n6954.log" &
 disown
 fleet_wait_listen 6954
 fleet_wait_ping 6954
+# Its first role row is durable, so the marker is gone: from its next start
+# on, this seat is checked as any other is (BUG-0291).
+[ ! -e "$D/restored/pair0/FLINT-RESTORED" ] || { echo "FAIL: the booted pair kept its FLINT-RESTORED marker"; exit 1; }
+echo "  pair0 booted from the restore; its FLINT-RESTORED marker is gone"
 
 echo
 echo "== 9. the data survived and the SYSTEM ROWS did not (D4)"

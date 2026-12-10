@@ -158,6 +158,14 @@ authority; **migration rows** always dropped, because an in-flight move
 references a peer that does not exist in the new cluster and resuming it would
 be a controller chasing a ghost.
 
+A scrubbed store has started before and holds no role row, which is also how
+a store whose MANIFEST lost records looks, and a seat refuses that
+(BUG-0291). So restore leaves a file, `FLINT-RESTORED`, beside each pair's
+store, synced before it reports success; a seat accepts a role-less store
+that carries it, and removes it once its own first role row is durable, so
+from its second start a restored seat is checked like any other. The file is
+outside the store, so no loss inside the store can forge it.
+
 The second defence is structural: a restored cluster mints its **own internal
 CA**, so it cannot dial, be dialled by, or be fenced against the cluster it
 was copied from. Isolation is by mTLS rather than by hope.

@@ -400,6 +400,29 @@ fn restore() {
                 survivors.join(", ")
             ));
         }
+        // The scrub removed the role row on purpose; a seat refuses an
+        // initialised store without one unless this file says why
+        // (BUG-0291). Durable before success is reported, as the scrub is.
+        drop(kv);
+        let marker = pair_dir.join(flint_storage::manifest::RESTORED_MARKER);
+        let write_marker = || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&marker)?;
+            writeln!(
+                f,
+                "restored from set {} by flint-backup; its role row was scrubbed (D4)",
+                report.id
+            )?;
+            f.sync_all()?;
+            std::fs::File::open(&pair_dir)?.sync_all()
+        };
+        write_marker().unwrap_or_else(|e| {
+            die(&format!(
+                "pair {}: writing {}: {e}; a seat would refuse this store",
+                pair.index,
+                marker.display()
+            ))
+        });
         olog!(
             "pair {} restored from {} (epoch {} at seq {}): scrubbed {} role, {} claim(s), {} migration(s), {} repl cursor(s); kept {} promotion fence(s) — verified across a reopen",
             pair.index,

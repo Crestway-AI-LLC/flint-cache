@@ -18,6 +18,15 @@ use crate::Kv;
 
 /// System rows live outside the user envelope space ('M'/'S'/'Z').
 pub const ROLE_KEY: &[u8] = b"\x00flint\x00role";
+
+/// A file `flint-backup restore` leaves in each pair's data directory: the
+/// store was scrubbed of its role row on purpose (D4), and has not booted
+/// since. A seat refuses an initialised store with no role row, which is how
+/// a MANIFEST that lost records looks (BUG-0291); this file is what tells the
+/// two apart, and it lives outside the store, so no loss inside the store can
+/// forge it. The seat removes it once its own role row is durable, so a
+/// restored seat is checked like any other from its second start on.
+pub const RESTORED_MARKER: &str = "FLINT-RESTORED";
 pub const CLAIM_KEY_PREFIX: &[u8] = b"\x00flint\x00claim\x00";
 /// In-flight slot migrations. Durable, node-local (a system row, so not
 /// shipped on the replication stream): the persisted phase is what lets a

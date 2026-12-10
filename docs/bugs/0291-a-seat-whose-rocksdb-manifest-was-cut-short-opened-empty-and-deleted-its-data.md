@@ -85,6 +85,17 @@ or reset it, and a seat's write path pays one more small fsync each tick.
 - **A MANIFEST that loses records but keeps the role row's SST** is not
   caught: A sees the role row and lets the open go on, and RocksDB deletes
   the other SSTs it no longer lists. B would catch it.
+- **A restored store is not refused** (found by the EC2 gate of 2026-12-10,
+  where `backup_drill` and `restore_cut_drill` failed: `flint-backup restore`
+  scrubs the role row on purpose, ADR-0011 D4, and A refused the restored
+  store). Restore now leaves a file, `FLINT-RESTORED`, beside each pair's
+  store (`manifest::RESTORED_MARKER`), synced before it reports success. A
+  role-less store carrying it starts; the seat flushes its first role row and
+  then removes the file, so from its second start a restored seat is checked
+  like any other. The file lives outside the store, so a MANIFEST that lost
+  records cannot forge it. Held by `backup_drill` (the marker is on both
+  restored pairs, and gone once pair 0 has booted) and by
+  `a_restored_store_starts_and_one_that_lost_its_role_does_not`.
 - **A seat whose first start was cut short** before it wrote its role row
   has a `CURRENT` and no role row, and is now refused too; the message says
   to remove the directory if the seat never served.

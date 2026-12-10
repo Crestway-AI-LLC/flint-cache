@@ -372,6 +372,9 @@ fn refuse_a_store_that_lost_its_role(dir: &std::path::Path) -> std::io::Result<(
         return Ok(());
     };
     match flint_storage::manifest::read_role_checked(&kv) {
+        // A restore scrubs the role row on purpose and says so with a file
+        // beside the store; the first start writes the role and removes it.
+        Ok(None) if dir.join(flint_storage::manifest::RESTORED_MARKER).exists() => Ok(()),
         Ok(None) => Err(std::io::Error::other(format!(
             "the store at {} has been opened before but holds no role row: its MANIFEST \
              may have lost records, and opening it for writing would delete the data files \
@@ -1765,6 +1768,57 @@ fn unpack_write_wait_peak(v: u64) -> (u64, u64, u64) {
 }
 
 #[cfg(all(test, feature = "rocks"))]
+mod lost_role_guard_tests {
+    use flint_storage::Kv;
+    use flint_storage::manifest::{self, Epoch, RESTORED_MARKER, Role, RoleClaim};
+
+    /// BUG-0291's guard refuses an initialised store with no role row, and
+    /// lets one through that `flint-backup restore` scrubbed and marked, or
+    /// that holds a role row. The gate of 2026-12-10 found the second case
+    /// refused: a restore scrubs the role row on purpose (D4).
+    #[test]
+    fn a_restored_store_starts_and_one_that_lost_its_role_does_not() {
+        let dir = std::env::temp_dir().join(format!("flint-lostrole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let kv = flint_storage::rocks::RocksKv::open(&dir).expect("open");
+            kv.put(b"user-row", b"v");
+            kv.flush_checked().expect("flush");
+        }
+        assert!(
+            super::refuse_a_store_that_lost_its_role(&dir).is_err(),
+            "an initialised store with no role row and no restore marker started"
+        );
+        std::fs::write(dir.join(RESTORED_MARKER), "restored").expect("marker");
+        assert!(
+            super::refuse_a_store_that_lost_its_role(&dir).is_ok(),
+            "a restored store, marked as such, was refused"
+        );
+        std::fs::remove_file(dir.join(RESTORED_MARKER)).expect("unmark");
+        {
+            let kv = flint_storage::rocks::RocksKv::open(&dir).expect("open");
+            manifest::set_role(
+                &kv,
+                RoleClaim {
+                    role: Role::Master,
+                    epoch: Epoch {
+                        generation: 0,
+                        counter: 1,
+                    },
+                },
+            )
+            .expect("role");
+            kv.flush_checked().expect("flush");
+        }
+        assert!(
+            super::refuse_a_store_that_lost_its_role(&dir).is_ok(),
+            "a store with a role row was refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, feature = "rocks"))]
 mod write_wait_peak_packing_tests {
     use super::{pack_write_wait_peak, unpack_write_wait_peak};
     #[test]
@@ -3022,6 +3076,28 @@ fn main() -> std::io::Result<()> {
                     },
                 )
                 .map_err(|e| std::io::Error::other(format!("manifest role: {e:?}")))?;
+            }
+            // A store `flint-backup restore` scrubbed boots here for the first
+            // time: its role row is written above, and once it is durable the
+            // restore's marker goes, so the next start is checked as any
+            // other's is (BUG-0291).
+            let marker = std::path::Path::new(&dir).join(manifest::RESTORED_MARKER);
+            if marker.exists() {
+                kv.flush_checked().map_err(|e| {
+                    std::io::Error::other(format!(
+                        "flushing the first role row of a restored store: {e}"
+                    ))
+                })?;
+                std::fs::remove_file(&marker).map_err(|e| {
+                    std::io::Error::other(format!(
+                        "removing {} once the role row was durable: {e}",
+                        marker.display()
+                    ))
+                })?;
+                elog!(
+                    "restored store: first role row durable, {} removed",
+                    marker.display()
+                );
             }
             // A restored spare asserts mastership in a NEW GENERATION:
             // (g,c) -> (g+1, 1). The whole dead lineage is thereby fenced —
