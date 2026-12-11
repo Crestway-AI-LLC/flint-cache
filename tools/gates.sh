@@ -230,7 +230,7 @@ CORE="${FLINT_CORE_ORDER:-kill_order bind_dial_sites seat_names restart repl kil
       controller_multipair controlplane cp_growth cp_publish failover_bystander failover_churn handover_hold gates stall_evidence bug_state_markers adr_state_markers client_compat_fetch_reasons port_allocator internal_mtls json lease lease_after_repoint cp_restart_tenant_flags
       fanout_timeout loaded_promote loading_visible m3_exit migrate_slots min_replicas node_tls proxy_backpressure
       proxy_cache proxy_tls read_under_stall replica_reads replica_stale_fence rw_isolation
-      scan slot_cutover slot_cutover_recovery slot_moved snapshot_restore
+      scan slot_cutover slot_cutover_recovery slot_move_retry slot_moved snapshot_restore
       tenant tenant_rebalance tenant_remove token_hash
       vital_thread fullsync_cutoff zombie_rejoin restore_cut backup_status cp_dead_core engine_write_fault engine_read_fault write_deadline fullsync_rate edge_reroute rewind_rejoin rewind_ack_space rewind_lower_space fullsync_ckpt_dir wal_headroom wal_budget evictable_ns evictable_agree min_replicas_survivable roll_shed proxy_chain
       walgap_quarantine three_member_repoint pipeline_nodelay batch_commit_failure build_read_failure cp_watch_idle reattach_node induced_ratchet collection_admission wal_window flintinfo_numeric host_verbs start_first_member_down verify_controller stream_groups_failover}"

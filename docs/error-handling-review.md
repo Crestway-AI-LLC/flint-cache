@@ -386,7 +386,11 @@ Moving slots between pairs: the copy, the phase records, the cut-over, the purge
 
 - **A migration record that does not decode** stops the node at its next start since BUG-0287 (`scan_all_migrations_checked` answers `Corrupt`, and startup refuses the store), so a corrupt record is noticed. While the node runs, `FLINTSLOTSTATS` and `FLINTMIGRATIONS` still list through the unchecked scan, which skips such a record without a word.
 - **A record that cannot be read** is no longer read as no record (BUG-0287): the slot gate refuses the command, and `FLINTMIGRATEOUT` ships nothing.
-- **Still open:** the crash matrix (each party dying at each phase), whether a purge can follow an incomplete copy, and `call_retrying`'s resend of a partly copied batch were not swept again here; `slot_cutover_recovery_drill.sh`, `slot_cutover_drill.sh` and BUG-0132's fix are what hold them today.
+**Swept 2026-12-10.**
+
+- **`call_retrying` retries only `Err`**, which means no reply arrived in the budget, and only for the control calls (`FLINTINDEXEDROW`, `FLINTSLOTFREEZE`, `FLINTSLOTMOVED`, `FLINTSLOTABORT`), each idempotent at a bumped epoch. A refusal (`Value::Error`) is the source's answer and is not retried. The copy stream is never resent within an attempt: a read that times out is waited on until the attempt's 120 s deadline, and the deadline, a closed link or any other error rolls the attempt back.
+- **A partly copied slot was not safe to copy again** (BUG-0296, FIXED): the rows a failed attempt left stayed on the destination, and a retry copied on top of them, so a key the source deleted in between came back. The destination now empties the slot once the source accepts the copy.
+- **Still open:** the crash matrix (each party dying at each phase) and whether the source's purge can follow an incomplete copy were not swept again here; `slot_cutover_recovery_drill.sh`, `slot_cutover_drill.sh` and BUG-0132's fix are what hold them today.
 
 ## J. Commands and data types
 

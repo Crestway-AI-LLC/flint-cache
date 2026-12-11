@@ -458,7 +458,36 @@ fn migrate_in(
             Ok(Decoded::Complete(frame, used)) => {
                 buf.drain(..used);
                 match frame {
-                    Value::Simple(s) if s == "MIGRATEOUT-OK" => {}
+                    // The source has accepted: it owns the slot and is about
+                    // to send all of it.
+                    Value::Simple(s) if s == "MIGRATEOUT-OK" => {
+                        if self_addr.is_some() {
+                            // BUG-0296: what this node holds of the slot before
+                            // the import is not the slot. After a cutover the
+                            // slot holds what the source held and nothing else,
+                            // and the stream sends only that: the rows the
+                            // source has, then the writes after its snapshot.
+                            // Rows already here were left by an import that
+                            // died part way (a rollback, or none when a node
+                            // died) or by an earlier handoff's purge cut short.
+                            // A key the source deleted between that attempt and
+                            // this one is in no snapshot and no tail, and came
+                            // back with its old value once this attempt took the
+                            // slot. So the slot starts empty, here and not
+                            // before: a source that refuses (it moved the slot
+                            // already) must leave this node's rows alone. The
+                            // deletes reach the WAL before the import's rows,
+                            // and replicas drop them too. Data-ship (no self
+                            // address) claims nothing and keeps what is here.
+                            let stale = purge_slot_rows(kv.as_ref(), ns, slot);
+                            if stale > 0 {
+                                elog!(
+                                    "migrate-in slot {slot}: removed {stale} rows left from an \
+                                     earlier import before pulling from {src} (BUG-0296)"
+                                );
+                            }
+                        }
+                    }
                     Value::Error(e) => {
                         rollback();
                         return Value::Error(format!("ERR migrate source: {e}"));
