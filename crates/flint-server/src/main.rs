@@ -4521,6 +4521,8 @@ struct PendingBatch<'a> {
     /// this box the write_deadline drill could no longer arm its positive
     /// control at any rung, having armed at 128 threads before ADR-0027.
     _inflight: Vec<WriteInFlight>,
+    /// Each staged write's ADR-0066 admission, released after the commit.
+    _admitted: Vec<migrate::Admitted>,
     replies: Vec<Value>,
 }
 
@@ -4548,6 +4550,7 @@ impl<'a> PendingBatch<'a> {
             _stripes: Vec::new(),
             held: std::collections::HashSet::new(),
             _inflight: Vec::new(),
+            _admitted: Vec::new(),
             replies: Vec::new(),
         }
     }
@@ -4623,6 +4626,7 @@ fn commit_pending(
         _stripes,
         held: _,
         _inflight,
+        _admitted,
         replies,
     } = b;
     let ops = kv.into_ops();
@@ -4663,6 +4667,8 @@ fn commit_pending(
     // from its arrival to here, and its service time is what the next
     // arrival is judged against.
     drop(_inflight);
+    // ADR-0066: a slot freeze waiting on these writes may go on now.
+    drop(_admitted);
     out
 }
 
@@ -4898,6 +4904,9 @@ fn serve(
                         // flight until the batch commits, not until it is
                         // staged.
                         b._inflight.push(WriteInFlight::enter());
+                        // ADR-0066: admitted until the batch commits, for the
+                        // same reason.
+                        b._admitted.push(migrate::Admitted::enter());
                         let reply = execute(
                             store,
                             read_only,
@@ -5437,6 +5446,16 @@ fn log_lag_edge(
     }
 }
 
+/// `FLINT_TEST_HOLD_ADMITTED_MS`, read once (ADR-0066's drill hook).
+fn test_hold_admitted_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("FLINT_TEST_HOLD_ADMITTED_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+}
+
 fn admit_write_path(
     work: Work<'_>,
     ro: bool,
@@ -5449,7 +5468,7 @@ fn admit_write_path(
     // node no longer owns is redirected with -MOVED; a write to a slot frozen
     // mid-cutover is shed with -TRYAGAIN. Guarded by `migration_active` so
     // ordinary traffic (no overrides) never pays the extra manifest read.
-    if migration_active.load(Ordering::Relaxed)
+    if migration_active.load(Ordering::SeqCst)
         && let Some(keyed) = work
             .cmds
             .iter()
@@ -5702,6 +5721,9 @@ fn exec_transaction(
     if let Some(refusal) = check_node_health(work, ro) {
         return refusal;
     }
+    // ADR-0066: counted from before the slot gate until the transaction
+    // commits, so a slot freeze waits for it.
+    let _admitted = (work.write && !ro).then(migrate::Admitted::enter);
     if let Some(refusal) = admit_write_path(work, ro, conn_ns, rocks, migration_active, hub) {
         return refusal;
     }
@@ -6758,8 +6780,24 @@ fn execute(
         }
         return migrate::flintslotabort(rocks, args);
     }
+    // ADR-0066: counted from before the slot gate until the write commits. A
+    // batched write is counted by its batch, which commits it.
+    let _admitted = (is_write && !ro && batch_kv.is_none()).then(migrate::Admitted::enter);
     if let Some(refusal) = admit_write_path(work, ro, conn_ns, rocks, migration_active, hub) {
         return refusal;
+    }
+    // Test-only (ADR-0066): FLINT_TEST_HOLD_ADMITTED_MS=<ms> holds a write to a
+    // key containing `{held}:hold` that long after its slot gate admitted it,
+    // so a drill can put a freeze between a write's admission and its commit
+    // DETERMINISTICALLY rather than by racing for a window of microseconds.
+    // Unset, it costs one env lookup per process.
+    if is_write
+        && let Some(ms) = test_hold_admitted_ms()
+        && work.cmds.iter().any(|c| {
+            commands::command_key(c).is_some_and(|k| k.windows(11).any(|w| w == b"{held}:hold"))
+        })
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     // Counted from here to the end of the call, so a write that blocks on the
     // async queue's consumer or on a contended stripe is measured as the slow

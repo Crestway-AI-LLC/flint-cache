@@ -372,6 +372,10 @@ const SEAT_ENV_NAMES: &[&str] = &[
     // `vital_thread` shows a vital one ending the seat and a reporting one
     // counted. Listed for the same reason as the two above.
     "FLINT_TEST_PANIC_THREAD",
+    // Test-only (ADR-0066): holds one write between its slot check and its
+    // commit, so `slot_freeze_admitted` lands a freeze in that window every
+    // run. Listed for the same reason as the three above.
+    "FLINT_TEST_HOLD_ADMITTED_MS",
     "FLINT_WRITE_BUFFER_MB",
 ];
 

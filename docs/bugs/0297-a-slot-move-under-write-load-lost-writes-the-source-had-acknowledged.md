@@ -72,6 +72,9 @@ unchanged.
   drain may end without it. Not observed: the drill, the 20-move probe, and
   on 2026-12-20 100 more moves with pipelined writers and with writers held
   by the soft lag cap (about 29.8 million acknowledged writes) lost nothing.
-  Closing it needs the freeze to wait for writes already admitted to the
-  slot: [ADR-0066](../adr/0066-a-slot-freeze-waits-for-writes-already-admitted.md)
-  (proposed).
+  **Closed 2026-12-20 by
+  [ADR-0066](../adr/0066-a-slot-freeze-waits-for-writes-already-admitted.md):**
+  the freeze waits up to 2 s for the writes it has already admitted, and
+  refuses (the move fails and nothing is handed over) if one takes longer.
+  `tools/slot_freeze_admitted_drill.sh` holds a write between its admission
+  and its commit to put a freeze inside that window every time.

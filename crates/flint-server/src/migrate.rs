@@ -30,6 +30,69 @@ use crate::RocksHandle;
 #[cfg(feature = "rocks")]
 use crate::{commands, internal_connect};
 
+// ADR-0066: a slot freeze waits for the writes already admitted.
+//
+// The slot gate runs when a write is admitted, and the write commits later:
+// after a wait for its write permit, the soft lag cap's 2 ms, or the end of
+// the pipelined batch it was staged in. A write admitted before a freeze and
+// committed after the destination read the source's position could miss the
+// drain (BUG-0297's remaining gap). So every client write is counted from
+// before its slot gate until it commits, under the epoch it entered in, and a
+// freeze moves to the next epoch and waits for the previous one to empty.
+//
+// Counted always, not only while `migration_active` is set: on a source that
+// flag is first set by the freeze itself, so the writes in flight at the
+// freeze had all read it as false.
+static ADMIT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADMITTED: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+/// One freeze waits at a time: two waiting at once would each move the epoch,
+/// and new writes would land in the half the first is waiting on.
+#[cfg(feature = "rocks")]
+static FREEZE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// How long a freeze waits for admitted writes before it gives up and puts
+/// the slot back.
+#[cfg(feature = "rocks")]
+const FREEZE_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A client write, counted from before its slot gate until it commits. Hold it
+/// for as long as the write's `WriteInFlight`.
+pub(crate) struct Admitted(usize);
+
+impl Admitted {
+    pub(crate) fn enter() -> Self {
+        let half = (ADMIT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) & 1) as usize;
+        ADMITTED[half].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(half)
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        ADMITTED[self.0].fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Move to the next epoch and wait, up to `limit`, for every write admitted
+/// under the previous one to commit. A write that enters the old epoch after
+/// this has seen it empty entered after the caller's phase write, so its slot
+/// gate sees the freeze. False if the wait ran out.
+#[cfg(feature = "rocks")]
+fn drain_admitted(limit: std::time::Duration) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let old = (ADMIT_EPOCH.fetch_add(1, SeqCst) & 1) as usize;
+    let deadline = std::time::Instant::now() + limit;
+    while ADMITTED[old].load(SeqCst) != 0 {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    true
+}
+
 /// Average-rate limiter for a bulk copy that shares a node with live traffic.
 /// Reads its cap (bytes/sec; 0 = unlimited) after each flush and sleeps so
 /// cumulative throughput stays under it. Reading the cap per flush makes it
@@ -1008,7 +1071,6 @@ pub(crate) fn flintslotfreeze(
     migration_active: &Arc<AtomicBool>,
     args: &[Vec<u8>],
 ) -> Value {
-    use flint_storage::manifest::MigrationPhase;
     let Some(kv) = rocks else {
         return Value::Error("ERR FLINTSLOTFREEZE requires the rocks engine".into());
     };
@@ -1021,13 +1083,61 @@ pub(crate) fn flintslotfreeze(
         return Value::Error("ERR FLINTSLOTFREEZE <slot> <dest> [ns]".into());
     };
     let ns: &[u8] = args.get(3).map(|v| v.as_slice()).unwrap_or(b"0");
-    match set_slot_phase(kv.as_ref(), ns, slot, MigrationPhase::Migrating, peer) {
-        Ok(()) => {
-            migration_active.store(true, Ordering::Relaxed);
-            Value::Simple(format!("OK slot {slot} frozen"))
-        }
-        Err(e) => Value::Error(format!("ERR slot freeze fenced: {e:?}")),
+    freeze_slot(kv.as_ref(), migration_active, ns, slot, peer, FREEZE_DRAIN)
+}
+
+/// The freeze itself, with the wait's bound as a parameter so a test can
+/// exercise the timeout without waiting out the real one.
+#[cfg(feature = "rocks")]
+fn freeze_slot(
+    kv: &RocksKv,
+    migration_active: &AtomicBool,
+    ns: &[u8],
+    slot: u16,
+    peer: &str,
+    limit: std::time::Duration,
+) -> Value {
+    use flint_storage::manifest::MigrationPhase;
+    let _serial = FREEZE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // What to put back if the admitted writes do not finish in time.
+    let prev = match flint_storage::manifest::read_migration_checked(kv, ns, slot) {
+        Ok(prev) => prev,
+        Err(e) => return Value::Error(format!("ERR slot {slot}'s migration record: {e}")),
+    };
+    // A retry of a freeze that already answered OK: its wait is done, and every
+    // write admitted since has seen the phase.
+    let already = prev
+        .as_ref()
+        .is_some_and(|r| r.phase == MigrationPhase::Migrating);
+    // The flag before the phase, so a write that reads the flag as false was
+    // admitted before the phase was written and is in the epoch drained below.
+    migration_active.store(true, Ordering::SeqCst);
+    if let Err(e) = set_slot_phase(kv, ns, slot, MigrationPhase::Migrating, peer) {
+        return Value::Error(format!("ERR slot freeze fenced: {e:?}"));
     }
+    if already || drain_admitted(limit) {
+        return Value::Simple(format!("OK slot {slot} frozen"));
+    }
+    // ADR-0066: a write admitted before the freeze is still running. Put the
+    // slot back and refuse, so the destination rolls back and nothing is
+    // handed over without it.
+    let restored = match prev {
+        None => {
+            flint_storage::manifest::clear_migration(kv, ns, slot);
+            Ok(())
+        }
+        Some(r) => set_slot_phase(kv, ns, slot, r.phase, &r.peer),
+    };
+    elog!(
+        "slot {slot} freeze: writes admitted before it were still running after {} ms; \
+         the slot is not frozen (restore: {restored:?}) (ADR-0066)",
+        limit.as_millis()
+    );
+    Value::Error(format!(
+        "ERR slot {slot} freeze: writes admitted before it did not finish within {} ms; \
+         the slot is not frozen",
+        limit.as_millis()
+    ))
 }
 
 #[cfg(not(feature = "rocks"))]
@@ -1662,5 +1772,113 @@ mod ctl_reply_cap_tests {
     #[test]
     fn a_slow_reader_does_not_look_like_a_missing_cap() {
         assert_cap_refuses_trickling_peer(std::time::Duration::from_millis(1));
+    }
+}
+
+#[cfg(all(test, feature = "rocks"))]
+mod admission_tests {
+    use super::*;
+    use flint_storage::manifest::{MigrationPhase, read_migration_checked};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// The two tests move the process-wide epoch; one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn store(tag: &str) -> RocksKv {
+        let dir = std::env::temp_dir().join(format!("flint-adr66-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        RocksKv::open(&dir).expect("open")
+    }
+
+    /// Admit a write on another thread and hold it for `hold`; returns once it
+    /// is admitted.
+    fn hold_admitted(hold: Duration) -> std::thread::JoinHandle<()> {
+        let (tx, rx) = mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _w = Admitted::enter();
+            let _ = tx.send(());
+            std::thread::sleep(hold);
+        });
+        rx.recv().expect("admitted");
+        h
+    }
+
+    /// ADR-0066. A write admitted before the freeze holds the freeze's answer
+    /// until it commits; a write admitted while the freeze waits does not,
+    /// because it is in the next epoch and its slot gate sees the freeze.
+    #[test]
+    fn a_freeze_waits_for_the_writes_admitted_before_it_and_no_others() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let kv = store("wait");
+        let active = AtomicBool::new(false);
+        let before = hold_admitted(Duration::from_millis(400));
+        let after = std::thread::spawn(|| {
+            // Inside the freeze's wait, and held well past it.
+            std::thread::sleep(Duration::from_millis(100));
+            let _w = Admitted::enter();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let t = Instant::now();
+        let reply = freeze_slot(&kv, &active, b"0", 7, "127.0.0.1:1", Duration::from_secs(2));
+        let took = t.elapsed();
+        assert!(
+            matches!(&reply, Value::Simple(s) if s == "OK slot 7 frozen"),
+            "{reply:?}"
+        );
+        assert!(
+            took >= Duration::from_millis(300),
+            "answered after {took:?}, before the admitted write committed"
+        );
+        assert!(
+            took < Duration::from_millis(1500),
+            "answered after {took:?}: it waited on a write admitted after the freeze"
+        );
+        assert!(active.load(Ordering::SeqCst));
+        let rec = read_migration_checked(&kv, b"0", 7)
+            .expect("read")
+            .expect("record");
+        assert_eq!(rec.phase, MigrationPhase::Migrating);
+        before.join().expect("join");
+        after.join().expect("join");
+    }
+
+    /// ADR-0066. A write that outlasts the bound makes the freeze refuse, and
+    /// the slot is left as it was: not frozen, so nothing is handed over.
+    #[test]
+    fn a_freeze_that_outwaits_its_bound_refuses_and_leaves_the_slot_unfrozen() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let kv = store("bound");
+        let active = AtomicBool::new(false);
+        let held = hold_admitted(Duration::from_millis(700));
+        let reply = freeze_slot(
+            &kv,
+            &active,
+            b"0",
+            9,
+            "127.0.0.1:1",
+            Duration::from_millis(150),
+        );
+        assert!(
+            matches!(&reply, Value::Error(e) if e.contains("not frozen")),
+            "{reply:?}"
+        );
+        assert!(
+            read_migration_checked(&kv, b"0", 9)
+                .expect("read")
+                .is_none(),
+            "the slot kept a migration record after a refused freeze"
+        );
+        held.join().expect("join");
+        // Once the write has committed, the same freeze goes through.
+        let reply = freeze_slot(
+            &kv,
+            &active,
+            b"0",
+            9,
+            "127.0.0.1:1",
+            Duration::from_millis(150),
+        );
+        assert!(matches!(&reply, Value::Simple(_)), "{reply:?}");
     }
 }

@@ -1,6 +1,7 @@
 # ADR-0066: A slot freeze waits for the writes it has already admitted
 
-Status: **PROPOSED 2026-12-20.** From BUG-0297's "What it does not do"
+Status: **ACCEPTED 2026-12-20, option A** (Jeff: "yes, build option A");
+**BUILT 2026-12-20** (As built, below). **Proposed 2026-12-20.** From BUG-0297's "What it does not do"
 (`docs/bugs/0297-a-slot-move-under-write-load-lost-writes-the-source-had-acknowledged.md`).
 
 ## Context
@@ -91,7 +92,7 @@ A commit path added later that forgets the check reopens the gap silently.
 **C. Leave it.** The gap needs a caught-up frame to fall inside one write's
 admission-to-commit time. Write it down and do nothing more.
 
-## Recommendation: A
+## Decision: A (recommended, accepted 2026-12-20)
 
 - **One place, not five.** The gate and the count sit together in
   `admit_write_path`. Every commit path is covered by the guard it already
@@ -112,3 +113,30 @@ admission-to-commit time. Write it down and do nothing more.
   written answers `-TRYAGAIN`.
 - A unit test: a write held past the bound makes the freeze answer an error,
   and the slot is not frozen afterwards.
+
+## As built (2026-12-20)
+
+- `migrate::Admitted` counts a client write from before its slot gate until
+  it commits, in one of two halves picked by `ADMIT_EPOCH`. The command path
+  and `EXEC` take one before `admit_write_path`; a pipelined batch takes one
+  per staged write and releases them after its commit, beside `WriteInFlight`.
+- **Counted always, not only while `migration_active` is set.** The option
+  above said the latter. On a source that flag is first set by the freeze
+  itself, so every write in flight at the freeze had read it as false and
+  would not have been counted. The cost is two atomic adds per write, the
+  same as `WriteInFlight`'s.
+- `FLINTSLOTFREEZE` (`freeze_slot`), one at a time: reads the slot's record,
+  sets `migration_active` (`SeqCst`, as is the gate's read of it), writes
+  `Migrating`, moves the epoch and waits for the previous half to empty, up to
+  2 s. On timeout it puts the record back as it was, logs `slot <n> freeze:
+  writes admitted before it were still running after 2000 ms; the slot is not
+  frozen`, and answers an error. A freeze of a slot already `Migrating` (a
+  retry of one that answered OK) answers OK without waiting.
+- Test-only `FLINT_TEST_HOLD_ADMITTED_MS=<ms>` holds a write to a key
+  containing `{held}:hold` that long after its slot gate.
+- `tools/slot_freeze_admitted_drill.sh` (in the gate list): a write held
+  800 ms with a freeze inside the hold is on the destination after the
+  cutover; a write held 3000 ms makes the freeze refuse, and the write is on
+  the source with no migration record left.
+- Unit tests: `a_freeze_waits_for_the_writes_admitted_before_it_and_no_others`,
+  `a_freeze_that_outwaits_its_bound_refuses_and_leaves_the_slot_unfrozen`.
