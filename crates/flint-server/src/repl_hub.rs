@@ -207,7 +207,42 @@ pub struct ReplHub {
     replicas: Mutex<HashMap<u64, (u64, u64)>>,
     /// (master_seq, wall_ms) samples, ascending in both.
     samples: Mutex<VecDeque<(u64, u64)>>,
+    /// The lag gates' current episode (BUG-0298): when it began (0 = none),
+    /// the last write it gated, and what it did. Counted here so the log
+    /// carries one line at each end of an episode instead of one per write.
+    lag_episode_since_ms: AtomicU64,
+    lag_episode_last_ms: AtomicU64,
+    lag_episode_shed: AtomicU64,
+    lag_episode_delayed: AtomicU64,
+    lag_episode_peak_ms: AtomicU64,
 }
+
+/// How the lag gates treated one write (BUG-0298).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LagVerdict {
+    /// Refused: lag at or above the hard cap.
+    Shed,
+    /// Slowed: lag at or above the soft cap.
+    Delayed,
+    /// Neither, or no live replica to measure lag against.
+    Clear,
+}
+
+/// An edge of a lag episode, for the caller to log once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LagEdge {
+    Began,
+    Ended {
+        lasted_ms: u64,
+        shed: u64,
+        delayed: u64,
+        peak_ms: u64,
+    },
+}
+
+/// A lag episode ends once no write has been gated for this long, so lag
+/// that hovers at a cap is one episode rather than a line per write.
+pub const LAG_EPISODE_QUIET_MS: u64 = 1_000;
 
 impl Default for ReplHub {
     fn default() -> Self {
@@ -230,7 +265,68 @@ impl ReplHub {
             widow_since_ms: AtomicU64::new(0),
             replicas: Mutex::new(HashMap::new()),
             samples: Mutex::new(VecDeque::new()),
+            lag_episode_since_ms: AtomicU64::new(0),
+            lag_episode_last_ms: AtomicU64::new(0),
+            lag_episode_shed: AtomicU64::new(0),
+            lag_episode_delayed: AtomicU64::new(0),
+            lag_episode_peak_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Record how the lag gates treated a write; returns an edge of the
+    /// episode the first time a write is gated and once the gates have been
+    /// quiet for `LAG_EPISODE_QUIET_MS` (BUG-0298). The end is seen by the
+    /// next write after the quiet period, so with no writes it is logged
+    /// late, never early. Two writes at an edge may both count in one
+    /// episode's totals; they are diagnostics, not accounting.
+    pub fn note_lag(&self, verdict: LagVerdict, lag_ms: u64, now_ms: u64) -> Option<LagEdge> {
+        if verdict == LagVerdict::Clear {
+            let since = self.lag_episode_since_ms.load(Ordering::Relaxed);
+            if since == 0
+                || now_ms.saturating_sub(self.lag_episode_last_ms.load(Ordering::Relaxed))
+                    < LAG_EPISODE_QUIET_MS
+                || self
+                    .lag_episode_since_ms
+                    .compare_exchange(since, 0, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                return None;
+            }
+            return Some(LagEdge::Ended {
+                lasted_ms: self
+                    .lag_episode_last_ms
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(since),
+                shed: self.lag_episode_shed.swap(0, Ordering::Relaxed),
+                delayed: self.lag_episode_delayed.swap(0, Ordering::Relaxed),
+                peak_ms: self.lag_episode_peak_ms.swap(0, Ordering::Relaxed),
+            });
+        }
+        match verdict {
+            LagVerdict::Shed => &self.lag_episode_shed,
+            _ => &self.lag_episode_delayed,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        self.lag_episode_peak_ms
+            .fetch_max(lag_ms, Ordering::Relaxed);
+        self.lag_episode_last_ms
+            .fetch_max(now_ms, Ordering::Relaxed);
+        self.lag_episode_since_ms
+            .compare_exchange(0, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+            .then_some(LagEdge::Began)
+    }
+
+    /// How long ago the freshest live replica (the one `effective_acked`
+    /// reads) last acked, in ms. None = no live replica.
+    pub fn freshest_ack_age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.replicas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|(_, last)| *last != 0 && now_ms.saturating_sub(*last) <= LIVENESS_WINDOW_MS)
+            .max_by_key(|(acked, last)| (*acked, *last))
+            .map(|(_, last)| now_ms.saturating_sub(*last))
     }
 
     /// Current soft/hard lag caps and min-replicas gate (hot-reloadable).
@@ -522,6 +618,56 @@ impl ReplHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lag_episode_logs_once_at_each_end() {
+        let hub = ReplHub::default();
+        assert_eq!(hub.note_lag(LagVerdict::Clear, 0, 1_000), None);
+        assert_eq!(
+            hub.note_lag(LagVerdict::Delayed, 600, 1_000),
+            Some(LagEdge::Began)
+        );
+        assert_eq!(hub.note_lag(LagVerdict::Shed, 1_127, 1_200), None);
+        assert_eq!(hub.note_lag(LagVerdict::Shed, 1_050, 1_300), None);
+        // Quiet for less than LAG_EPISODE_QUIET_MS: the same episode.
+        assert_eq!(hub.note_lag(LagVerdict::Clear, 10, 1_900), None);
+        assert_eq!(hub.note_lag(LagVerdict::Delayed, 500, 2_000), None);
+        assert_eq!(
+            hub.note_lag(LagVerdict::Clear, 0, 3_000),
+            Some(LagEdge::Ended {
+                lasted_ms: 1_000,
+                shed: 2,
+                delayed: 2,
+                peak_ms: 1_127
+            })
+        );
+        assert_eq!(hub.note_lag(LagVerdict::Clear, 0, 3_100), None);
+        // The next episode starts from zero.
+        assert_eq!(
+            hub.note_lag(LagVerdict::Shed, 1_100, 5_000),
+            Some(LagEdge::Began)
+        );
+        assert_eq!(
+            hub.note_lag(LagVerdict::Clear, 0, 6_000),
+            Some(LagEdge::Ended {
+                lasted_ms: 0,
+                shed: 1,
+                delayed: 0,
+                peak_ms: 1_100
+            })
+        );
+    }
+
+    #[test]
+    fn the_freshest_replicas_ack_age_is_that_replicas() {
+        let hub = ReplHub::default();
+        assert_eq!(hub.freshest_ack_age_ms(1_000), None);
+        let fast = hub.register_replica();
+        let slow = hub.register_replica();
+        hub.record_ack(fast, 30, 1_000);
+        hub.record_ack(slow, 10, 1_900);
+        assert_eq!(hub.freshest_ack_age_ms(2_100), Some(1_100));
+    }
 
     #[test]
     fn lag_tracks_the_freshest_live_replica() {

@@ -390,7 +390,8 @@ Moving slots between pairs: the copy, the phase records, the cut-over, the purge
 
 - **`call_retrying` retries only `Err`**, which means no reply arrived in the budget, and only for the control calls (`FLINTINDEXEDROW`, `FLINTSLOTFREEZE`, `FLINTSLOTMOVED`, `FLINTSLOTABORT`), each idempotent at a bumped epoch. A refusal (`Value::Error`) is the source's answer and is not retried. The copy stream is never resent within an attempt: a read that times out is waited on until the attempt's 120 s deadline, and the deadline, a closed link or any other error rolls the attempt back.
 - **A partly copied slot was not safe to copy again** (BUG-0296, FIXED): the rows a failed attempt left stayed on the destination, and a retry copied on top of them, so a key the source deleted in between came back. The destination now empties the slot once the source accepts the copy.
-- **Still open:** the crash matrix (each party dying at each phase) and whether the source's purge can follow an incomplete copy were not swept again here; `slot_cutover_recovery_drill.sh`, `slot_cutover_drill.sh` and BUG-0132's fix are what hold them today.
+- **The source's purge could follow an incomplete copy** (BUG-0297, FIXED 2026-12-19): under write load the destination ended its drain on a caught-up frame sent before the freeze, so writes the source acknowledged after it were never copied, and the handoff purged them. The drain now ends at the source's `latest_seq` read after the freeze. A write admitted before the freeze and committed after that read is still not covered (not observed, not measured).
+- **Still open:** the crash matrix (each party dying at each phase) was not swept again here; `slot_cutover_recovery_drill.sh`, `slot_cutover_drill.sh` and BUG-0132's fix are what hold it today.
 
 ## J. Commands and data types
 

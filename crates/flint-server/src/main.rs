@@ -40,7 +40,7 @@ use flint_resp::{Decoded, Value, decode, encode, encode_proto, encode_proto_flus
 use flint_storage::{Kv, MemKv};
 
 use crate::commands::Dispatcher;
-use crate::repl_hub::ReplHub;
+use crate::repl_hub::{LagEdge, LagVerdict, ReplHub};
 
 #[cfg(feature = "rocks")]
 use flint_storage::rocks::RocksKv;
@@ -5389,6 +5389,54 @@ fn latest_seq_of(_rocks: &Option<RocksHandle>) -> u64 {
     0
 }
 
+/// One line at each end of a lag-gate episode (BUG-0298). The counters say
+/// how many writes the gates shed or slowed; these lines say when, how far
+/// behind the freshest replica was, and whether its acks had stopped (a
+/// stalled replica or link) or were arriving behind a backlog (the master
+/// writing faster than it ships).
+fn log_lag_edge(
+    hub: &ReplHub,
+    rocks: &Option<RocksHandle>,
+    verdict: LagVerdict,
+    lag: u64,
+    now: u64,
+) {
+    match hub.note_lag(verdict, lag, now) {
+        None => {}
+        Some(LagEdge::Began) => {
+            let latest = latest_seq_of(rocks);
+            let acked = hub.effective_acked(now);
+            let gap =
+                acked.map_or_else(|| "-".to_string(), |a| latest.saturating_sub(a).to_string());
+            let age = hub
+                .freshest_ack_age_ms(now)
+                .map_or_else(|| "-".to_string(), |a| a.to_string());
+            elog!(
+                "write lag gate engaged: replication lag {lag} ms (soft {} ms, hard {} ms), first \
+                 write {}; master seq {latest}, freshest live replica acked {}, gap {gap} seqs, \
+                 its last ack {age} ms ago (BUG-0298)",
+                hub.lag_soft_ms(),
+                hub.lag_hard_ms(),
+                if verdict == LagVerdict::Shed {
+                    "shed"
+                } else {
+                    "delayed"
+                },
+                acked.map_or_else(|| "-".to_string(), |a| a.to_string()),
+            );
+        }
+        Some(LagEdge::Ended {
+            lasted_ms,
+            shed,
+            delayed,
+            peak_ms,
+        }) => elog!(
+            "write lag gate released: the episode lasted {lasted_ms} ms, {shed} writes shed, \
+             {delayed} delayed, peak lag {peak_ms} ms (BUG-0298)"
+        ),
+    }
+}
+
 fn admit_write_path(
     work: Work<'_>,
     ro: bool,
@@ -5517,16 +5565,29 @@ fn admit_write_path(
                     Ordering::Relaxed,
                 );
             }
-            if lag >= hub.lag_hard_ms() {
-                WRITES_SHED_LAG.fetch_add(1, Ordering::Relaxed);
-                return Some(Value::Error(
-                    "THROTTLED replication lag exceeds limit, retry with backoff".into(),
-                ));
+            let verdict = if lag >= hub.lag_hard_ms() {
+                LagVerdict::Shed
+            } else if lag >= hub.lag_soft_ms() {
+                LagVerdict::Delayed
+            } else {
+                LagVerdict::Clear
+            };
+            log_lag_edge(hub, rocks, verdict, lag, now);
+            match verdict {
+                LagVerdict::Shed => {
+                    WRITES_SHED_LAG.fetch_add(1, Ordering::Relaxed);
+                    return Some(Value::Error(
+                        "THROTTLED replication lag exceeds limit, retry with backoff".into(),
+                    ));
+                }
+                LagVerdict::Delayed => {
+                    WRITES_DELAYED_SOFT.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                LagVerdict::Clear => {}
             }
-            if lag >= hub.lag_soft_ms() {
-                WRITES_DELAYED_SOFT.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+        } else {
+            log_lag_edge(hub, rocks, LagVerdict::Clear, 0, now);
         }
         // ADR-0022: WAL headroom. Distinct from the lag gates above, which
         // bound the RPO in TIME; this one bounds how far the master may

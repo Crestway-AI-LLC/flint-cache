@@ -452,6 +452,8 @@ fn migrate_in(
     let mut chunk = [0u8; 64 * 1024];
     let mut applied: u64 = 0;
     let mut past_bulk = false;
+    // The source's write position read after the freeze (BUG-0297).
+    let mut drain_to: u64 = 0;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         match decode(&buf) {
@@ -560,7 +562,35 @@ fn migrate_in(
                                                 ));
                                             }
                                         }
+                                        // BUG-0297: the CAUGHTUP frames still
+                                        // queued on the stream were sent
+                                        // before the freeze, and each says
+                                        // "caught up" only up to the source's
+                                        // position when it was sent. Writes
+                                        // the source accepted after that and
+                                        // before the freeze are behind them.
+                                        // Taking the first of those frames as
+                                        // the end of the drain flipped the
+                                        // slot without them, and the source
+                                        // then purged them: acknowledged
+                                        // writes, gone. The drain ends at the
+                                        // source's position read after the
+                                        // freeze, which every accepted write
+                                        // is below.
+                                        match source_latest_seq(src) {
+                                            Ok(seq) => drain_to = seq,
+                                            Err(e) => {
+                                                rollback();
+                                                return Value::Error(format!(
+                                                    "ERR migrate: {src}'s write position after the \
+                                                     freeze: {e}; the slot was not taken"
+                                                ));
+                                            }
+                                        }
                                         // Loop again to drain the frozen tail.
+                                    } else if (*cursor as u64) < drain_to {
+                                        // Frozen, but this frame predates the
+                                        // freeze point: keep draining.
                                     } else {
                                         // Step 5: flip dest-first, then source.
                                         manifest::clear_migration(kv.as_ref(), ns, slot);
@@ -727,6 +757,23 @@ fn migrate_in(
                 return Value::Error("ERR migrate decode".into());
             }
         }
+    }
+}
+
+/// The source's latest write sequence, from `FLINTINFO`'s `latest_seq`.
+/// Asked after the freeze, so every write the source accepted for the slot
+/// is at or below it (BUG-0297). Sequences are the source's own: compared
+/// only with the cursors its CAUGHTUP frames carry.
+#[cfg(feature = "rocks")]
+fn source_latest_seq(src: &str) -> Result<u64, String> {
+    match call_retrying(src, &[b"FLINTINFO"], 3, std::time::Duration::from_secs(5)) {
+        Ok(Value::Bulk(Some(raw))) => String::from_utf8_lossy(&raw)
+            .lines()
+            .find_map(|l| l.strip_prefix("latest_seq:"))
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or_else(|| "FLINTINFO carries no latest_seq".to_string()),
+        Ok(other) => Err(format!("FLINTINFO answered {other:?}")),
+        Err(e) => Err(e.to_string()),
     }
 }
 
