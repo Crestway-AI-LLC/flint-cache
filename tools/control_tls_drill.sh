@@ -133,8 +133,18 @@ for i in $(seq 1 40); do
 done
 [ -n "$NEW" ] || { echo "FAIL: no new leader after killing $LEADER"; exit 1; }
 SURV=$([ "$LEADER" = "1" ] && echo 7542 || echo 7541)
-R=$(resp $SURV 3 CPADDTENANT globex tok-glx globex 1)
+# A survivor that has not yet heard from the new leader answers "no leader
+# elected yet, retry", which is the CP's documented answer during an election
+# and the one flint-ctl's call_cp retries on. Only that answer is retried, for
+# up to 10 s; anything else fails at once (nightly gate 2026-12-18 found the
+# write sent once, to the survivor that had not heard yet).
+for i in $(seq 1 40); do
+  R=$(resp $SURV 3 CPADDTENANT globex tok-glx globex 1)
+  echo "$R" | grep -q "no leader elected yet" || break
+  sleep 0.25
+done
 echo "$R" | grep -q "subset" || { echo "FAIL: post-failover admin write: $R"; exit 1; }
+[ "$i" -gt 1 ] && echo "  the survivor learned the new leader after $((i - 1)) retries"
 [ "$(a GET ek)" = "hello" ] || { echo "FAIL: data path disturbed by CP failover"; exit 1; }
 echo "  node $NEW leads; admin writes continue; data path untouched"
 

@@ -60,10 +60,15 @@ zombie() {
   put $M zomb 0 200 >/dev/null
   # The successor is promoted above it and goes on past it.
   $B --port $S --engine rocks --data-dir "$d/s" 2>>"$d/s.log" &
-  fleet_wait_listen $S
+  # Listening is not loaded: a seat answers -LOADING to all but PING and INFO
+  # while it opens its store, FLINTPROMOTE included. Waiting only for the
+  # listener raced that on a loaded runner (nightly gate 2026-12-19).
+  fleet_wait_listen $S; fleet_wait_ping $S
   ac=$(info $M role_epoch | tr -c '0-9\n' ' ' | awk '{print $NF}')
-  case "$(valkey-cli -p $S FLINTPROMOTE 0 $((ac + 1)) | tr -d '\r')" in
-    "OK promoted"*) ;; *) echo "FAIL: the successor was not promoted"; exit 1 ;;
+  local pr
+  pr=$(valkey-cli -p $S FLINTPROMOTE 0 $((ac + 1)) 2>&1 | tr -d '\r')
+  case "$pr" in
+    "OK promoted"*) ;; *) echo "FAIL: the successor was not promoted: $pr"; exit 1 ;;
   esac
   put $S new 0 2000 >/dev/null
   # Fenced as the controller fences a zombie: max_epoch + 1.
