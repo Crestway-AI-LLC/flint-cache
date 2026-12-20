@@ -69,6 +69,9 @@ unchanged.
   the write commits after it, possibly after waiting for a write permit. A
   write that passed the gate before the freeze and commits after the
   destination read the source's position is above that position, and the
-  drain may end without it. Not observed (the drill and the 20-move probe
-  lost nothing after the fix) and not measured. Closing it needs the freeze
-  to wait for writes already admitted to the slot.
+  drain may end without it. Not observed: the drill, the 20-move probe, and
+  on 2026-12-20 100 more moves with pipelined writers and with writers held
+  by the soft lag cap (about 29.8 million acknowledged writes) lost nothing.
+  Closing it needs the freeze to wait for writes already admitted to the
+  slot: [ADR-0066](../adr/0066-a-slot-freeze-waits-for-writes-already-admitted.md)
+  (proposed).
