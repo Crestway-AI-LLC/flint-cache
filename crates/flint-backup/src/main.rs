@@ -1279,10 +1279,15 @@ fn status_listener(
                                     let r = status::restorable(&held, &cadence, now, started_ms);
                                     let stats =
                                         shown.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                                    Value::Bulk(Some(
-                                        status::info(&stats, &r, now, started_ms, &build)
-                                            .into_bytes(),
-                                    ))
+                                    let mut body =
+                                        status::info(&stats, &r, now, started_ms, &build);
+                                    // BUG-0300: the failure edges this seat
+                                    // could not journal.
+                                    body.push_str(&format!(
+                                        "journal_events_dropped:{}\r\n",
+                                        flint_journal::events_dropped()
+                                    ));
+                                    Value::Bulk(Some(body.into_bytes()))
                                 }
                                 "QUIT" => Value::Simple("OK".into()),
                                 _ => Value::Error(

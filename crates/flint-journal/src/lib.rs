@@ -205,41 +205,103 @@ pub fn now_ms() -> u64 {
 /// Report `event` to the control plane's journal. Best-effort with bounded
 /// timeouts: errors are swallowed by design (see module docs). Reads the
 /// reply so the append is processed before the connection drops.
+/// Events this process could not deliver to the journal (BUG-0300).
+///
+/// Emission stays best-effort: a transition is never held for its report.
+/// But a report that does not land used to leave no trace at all -- no line
+/// in the emitter's log, no counter, and a control plane that refused the
+/// append (`ERR journal append: ..`) was answered as delivered. A journal
+/// read is how an operator, the agent and `upgrade` decide what happened, so
+/// a silent gap read as nothing happening. Measured: a seat's `Demoted` and
+/// `Promoted`, sent to a control plane that was down or could not append,
+/// vanished with nothing said anywhere.
+static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Drops since the last log line, and when that line was written.
+static DROPPED_UNLOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DROP_LOGGED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many events this process has failed to deliver since it started: the
+/// control plane could not be reached, did not answer, or refused the append.
+/// Daemons with a `FLINTINFO` answer it as `journal_events_dropped`.
+pub fn events_dropped() -> u64 {
+    DROPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count a drop, and say so: one line a minute at most, naming the last
+/// event lost and why, so a control plane that is down for an hour costs one
+/// line a minute rather than one per event.
+fn note_drop(target: &str, event: &Event, why: &str) {
+    use std::sync::atomic::Ordering;
+    let total = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    let n = DROPPED_UNLOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = now_ms();
+    let last = DROP_LOGGED_MS.load(Ordering::Relaxed);
+    if (last == 0 || now.saturating_sub(last) >= 60_000)
+        && DROP_LOGGED_MS
+            .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        DROPPED_UNLOGGED.fetch_sub(n, Ordering::Relaxed);
+        elog!(
+            "journal: {n} event(s) not delivered since the last such line \
+             (journal_events_dropped {total}); the last, {:?} for {}, to {target}: {why}",
+            event.kind,
+            event.subject
+        );
+    }
+}
+
 pub fn emit(target: &str, tls: &Option<Arc<flint_tls::ClientConfig>>, event: &Event) {
-    let Ok(json) = serde_json::to_string(event) else {
-        return;
-    };
-    let _ = (|| -> std::io::Result<()> {
-        // BUG-0125: the DIAL gets the same 400ms this function already
-        // chose for the reply. The module header promises "bounded timeouts";
-        // it bounded both timeouts it could see and left the dial on the 3s
-        // backstop, which is 7.5x the budget it advertises.
-        let mut s = flint_tls::connect_within(target, tls, Duration::from_millis(400))?;
-        s.set_read_timeout(Some(Duration::from_millis(400)))?;
-        s.set_write_timeout(Some(Duration::from_millis(400)))?;
-        let frame = Value::Array(Some(vec![
-            Value::Bulk(Some(b"CPJOURNAL".to_vec())),
-            Value::Bulk(Some(json.into_bytes())),
-        ]));
-        let mut out = Vec::new();
-        encode(&frame, &mut out);
-        s.write_all(&out)?;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 1024];
-        loop {
-            match decode(&buf) {
-                Ok(Decoded::Complete(_, _)) => return Ok(()),
-                Ok(Decoded::NeedMore) => {
-                    let n = s.read(&mut chunk)?;
-                    if n == 0 {
-                        return Ok(());
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
+    if let Err(why) = deliver(target, tls, event) {
+        note_drop(target, event, &why);
+    }
+}
+
+/// One `CPJOURNAL`, answered `Ok` only when the control plane said it
+/// appended the line.
+fn deliver(
+    target: &str,
+    tls: &Option<Arc<flint_tls::ClientConfig>>,
+    event: &Event,
+) -> Result<(), String> {
+    let json = serde_json::to_string(event).map_err(|e| format!("could not encode it: {e}"))?;
+    // BUG-0125: the DIAL gets the same 400ms this function already chose for
+    // the reply. The module header promises "bounded timeouts"; it bounded
+    // both timeouts it could see and left the dial on the 3s backstop, which
+    // is 7.5x the budget it advertises.
+    let mut s = flint_tls::connect_within(target, tls, Duration::from_millis(400))
+        .map_err(|e| format!("could not connect: {e}"))?;
+    let io = |e: std::io::Error| format!("{e}");
+    s.set_read_timeout(Some(Duration::from_millis(400)))
+        .map_err(io)?;
+    s.set_write_timeout(Some(Duration::from_millis(400)))
+        .map_err(io)?;
+    let frame = Value::Array(Some(vec![
+        Value::Bulk(Some(b"CPJOURNAL".to_vec())),
+        Value::Bulk(Some(json.into_bytes())),
+    ]));
+    let mut out = Vec::new();
+    encode(&frame, &mut out);
+    s.write_all(&out)
+        .map_err(|e| format!("could not send it: {e}"))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match decode(&buf) {
+            // The append failed on the control plane's side: a full disk, a
+            // journal path it cannot open. Not delivered.
+            Ok(Decoded::Complete(Value::Error(e), _)) => return Err(format!("refused: {e}")),
+            Ok(Decoded::Complete(_, _)) => return Ok(()),
+            Ok(Decoded::NeedMore) => {
+                let n = s.read(&mut chunk).map_err(|e| format!("no answer: {e}"))?;
+                if n == 0 {
+                    return Err("the connection closed before an answer".into());
                 }
-                Err(_) => return Ok(()),
+                buf.extend_from_slice(&chunk[..n]);
             }
+            Err(_) => return Err("an answer that is not RESP".into()),
         }
-    })();
+    }
 }
 
 /// Fire-and-forget variant for hot-ish paths: the bounded network wait moves
@@ -1152,5 +1214,83 @@ mod evidence_kind_tests {
             "the evidence trail must be readable on its own"
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    fn event() -> Event {
+        Event {
+            at_ms: 1,
+            actor: "node:test".into(),
+            kind: EventKind::Promoted,
+            subject: "127.0.0.1:1".into(),
+            epoch: None,
+            cause: None,
+            detail: None,
+        }
+    }
+
+    /// A one-shot control plane that reads the request and answers `reply`
+    /// raw, or closes without a word when it is empty.
+    fn answering(reply: &'static [u8]) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = l.local_addr().expect("addr").to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = l.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                if !reply.is_empty() {
+                    let _ = c.write_all(reply);
+                }
+            }
+        });
+        addr
+    }
+
+    /// BUG-0300: only an answer that is not an error is a delivery. A refused
+    /// append, a connection closed before an answer and no listener at all are
+    /// each a drop, and `emit` counts it.
+    #[test]
+    fn only_an_appended_event_is_delivered_and_every_other_is_counted() {
+        assert_eq!(deliver(&answering(b"+OK\r\n"), &None, &event()), Ok(()));
+        let refused = deliver(
+            &answering(b"-ERR journal append: Is a directory\r\n"),
+            &None,
+            &event(),
+        );
+        assert!(
+            matches!(&refused, Err(e) if e.contains("refused") && e.contains("Is a directory")),
+            "{refused:?}"
+        );
+        let closed = deliver(&answering(b""), &None, &event());
+        assert!(
+            matches!(&closed, Err(e) if e.contains("closed")),
+            "{closed:?}"
+        );
+        // A port nothing listens on: bind one, learn it, let it go.
+        let dark = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().expect("addr").to_string()
+        };
+        let unreachable = deliver(&dark, &None, &event());
+        assert!(
+            matches!(&unreachable, Err(e) if e.contains("could not connect")),
+            "{unreachable:?}"
+        );
+
+        // Other tests in this binary may emit too, so count by difference.
+        let before = events_dropped();
+        emit(&answering(b"+OK\r\n"), &None, &event());
+        assert_eq!(events_dropped(), before, "a delivered event is not a drop");
+        emit(&answering(b"-ERR no\r\n"), &None, &event());
+        emit(&dark, &None, &event());
+        assert!(
+            events_dropped() >= before + 2,
+            "two drops, counted {}",
+            events_dropped() - before
+        );
     }
 }

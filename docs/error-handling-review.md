@@ -519,6 +519,12 @@ flintctl's lifecycle verbs (bootstrap, roll, upgrade, failover, verify, status),
 
 **Rules and history:** [ADR-0014](adr/0014-introspection-status-surface.md), [ADR-0028](adr/0028-a-verdict-must-name-what-it-examined.md), [ADR-0032](adr/0032-one-implementation-of-every-control-plane-mutation.md), [BUG-0083](bugs/0083-the-build-read-has-one-attempt-and-every-failure-looks-the-same.md), [BUG-0087](bugs/0087-upgrade-re-rolls-what-is-already-rolled.md), [BUG-0089](bugs/0089-a-failed-bring-up-is-not-fatal-and-its-reason-is-discarded.md), [BUG-0102](bugs/0102-three-more-remote-call-sites-read-a-failed-ssh-as-an-answer.md), [BUG-0119](bugs/0119-flintctl-panicked-on-a-master-that-was-merely-mid-promotion.md), [BUG-0159](bugs/0159-verify-has-no-controller-assertion-so-a-fleet-with-no-failover-passes.md), [BUG-0160](bugs/0160-the-raft-control-plane-accepts-what-single-node-refuses.md), [BUG-0264](bugs/0264-the-proxy-liveness-check-was-a-refused-operator-command.md), [release-checklist.md](release-checklist.md)
 
+**Swept 2026-12-21, two of the five questions.**
+
+- **The journal did not count what it dropped** (BUG-0300, FIXED): `flint_journal::emit` swallowed every failure and read a control plane's `ERR journal append` as a delivery, so events sent to a control plane that was down or could not append vanished with nothing logged or counted. Each drop is now counted (`journal_events_dropped` in `flint-server`'s and `flint-backup`'s `FLINTINFO`) and logged once a minute with its cause.
+- **The exporter shows a failed scrape as missing.** A target that does not answer, closes early, answers an error or answers something that is not RESP gives `{prefix}up 0` and no other series for it (read, and pinned by `a_dark_target_carries_no_version`), and a field whose value is not a number (`unknown`, `none`) is left out rather than exported as 0.
+- **Still open:** remote calls telling a failed ssh from an answer, a failed roll or upgrade step leaving the fleet serving, `verify` failing when it could not examine, and control-plane mutations failing halfway were not swept again here; BUG-0083, BUG-0087, BUG-0089, BUG-0102 and ADR-0028 and ADR-0032 hold them today.
+
 ## N. Cross-cutting sweep
 
 **P1** · whole tree · reviewer: anyone with grep and patience

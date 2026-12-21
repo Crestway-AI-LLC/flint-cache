@@ -58,6 +58,7 @@ start_sched 2s
 echo "== 1. the status port answers PING and FLINTINFO only"
 [ "$(valkey-cli -p $L PING | tr -d '\r')" = PONG ] || fail "PING"
 [ "$(field role)" = backup ] || fail "FLINTINFO has no role:backup"
+[ "$(field journal_events_dropped)" = 0 ] || fail "FLINTINFO has no journal_events_dropped:0 with its journal up (BUG-0300)"
 case "$(valkey-cli -p $L SET k v 2>&1)" in
   *"read-only status port"*) ;;
   *) fail "the status port did not refuse SET: $(valkey-cli -p $L SET k v 2>&1)" ;;
