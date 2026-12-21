@@ -455,6 +455,15 @@ flint-vec: the VEC and FT families, its channel to the pairs, rebuild after a re
 
 **Rules and history:** [ADR-0059](adr/0059-vector-search-filtered-by-metadata.md), [ADR-0060](adr/0060-redisearch-ft-vector-surface.md), [ADR-0061](adr/0061-vector-range-queries.md), [ADR-0062](adr/0062-geo-fields-in-ft.md), [ADR-0063](adr/0063-full-text-search-in-ft.md), [ADR-0064](adr/0064-ft-aggregate-and-cursors.md), [BUG-0200](bugs/0200-a-family-command-blocked-its-proxy-worker.md), [BUG-0203](bugs/0203-flint-vec-ignored-bind-and-listened-on-every-interface.md), [BUG-0265](bugs/0265-a-rebuild-installed-the-rows-a-tenant-planted-unchecked.md), [BUG-0271](bugs/0271-a-backfill-moved-written-documents-out-of-write-order.md), [vectors.md](vectors.md)
 
+**Swept 2026-12-21.**
+
+- **An FT rebuild took a failed read for an absent document** (BUG-0301, FIXED): any error answer to `HGETALL` or `JSON.GET` was read as "another type", and one to the index, definition, document or alias list as an empty list, so an index rebuilt over one unreadable block answered 1,932 of 2,000 with nothing said. Only a wrong-type answer means that now. A pair that is down did not reach it: the channel's 5 s timeout came first, and the rebuild waited.
+- **A panic under a lock** no longer leaves a process that serves no one (read): `held` ends the process on a poisoned lock and every namespace rebuilds, and a panic while a command is planned answers that command only (BUG-0277, ADR-0017's D2 amendment).
+- **A write that landed but was not read back** takes its key out of the index, logs why, and answers `COPROCUNAVAIL the write landed but could not be indexed` (read). The index is short of that key until it is written again or the namespace rebuilds, and the client is the one told.
+- **Skipped vector rows are counted and logged** on rebuild, by reason, with the first one named (read; BUG-0265). No metric carries the count.
+- **A failed persist leaves the index untouched** and relays the pair's error (read): `VEC.*` commits to memory only after every durable step answered.
+- **Still open:** a channel lost after a routed write was sent answers `COPROCUNAVAIL` without saying whether the write landed, as a client's own lost connection does. Every routed write but `EVAL` and `EVALSHA` gives the same result when repeated.
+
 ## L. Startup, configuration and shutdown
 
 **P2** · ≈ 2,900 lines · reviewer: Rust, systems
