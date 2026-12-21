@@ -407,14 +407,32 @@ fn warn_unknown_node_env(key: &str) {
     }
 }
 
-/// An inventory switch that defaults to on: `on` or `off`, and nothing else.
-/// A misspelt `off` read as on would leave on what the operator turned off.
+/// An inventory switch: `on` or `off`, and nothing else. A misspelt `off`
+/// read as on would leave on what the operator turned off. The switches that
+/// default to off (`tls`, `client-tls`, `controller`, `ssh-sudo`,
+/// `rebalance-execute`, `disposable`) were read as `val == "on"`, so
+/// `tls yes` started a fleet without TLS and said nothing (BUG-0299).
 fn on_or_off(key: &str, val: &str) -> bool {
     match val {
         "on" => true,
         "off" => false,
         _ => die(&format!(
             "inventory: `{key}` takes on or off, got `{key} {val}`"
+        )),
+    }
+}
+
+/// A number an inventory key takes. A value that does not parse ends
+/// flintctl, naming the key and the value (BUG-0299): it was read as
+/// `val.parse().ok()`, so `min-replicas one`, `wal-fsync-ms 50O`, or a line
+/// copied with its description from self-hosting.md's tunables table, was the
+/// same as no line, and `reload` said it had pushed the fleet's knobs.
+/// flint-server refuses such a flag itself (BUG-0290); flintctl never sent it.
+fn number<T: std::str::FromStr>(key: &str, val: &str) -> Option<T> {
+    match val.parse() {
+        Ok(v) => Some(v),
+        Err(_) => die(&format!(
+            "inventory: `{key}` takes a number, got `{key} {val}`"
         )),
     }
 }
@@ -442,7 +460,7 @@ fn parse_inventory(path: &str) -> Inventory {
         match key {
             "statedir" => inv.statedir = val.to_string(),
             "bins" => inv.bins = val.to_string(),
-            "tls" => inv.tls = val == "on",
+            "tls" => inv.tls = on_or_off(key, val),
             "cp" => inv.cp.push(val.to_string()),
             "pair" => inv.pairs.push(val.split(',').map(String::from).collect()),
             "proxy" => inv.proxies.push(val.to_string()),
@@ -457,8 +475,8 @@ fn parse_inventory(path: &str) -> Inventory {
             // ADR calls the family; normalising it here would hide a typo
             // ("VEC" vs "VEC.") until a command silently took the keyed
             // path instead of the family path.
-            "coproc-index-bytes" => inv.coproc_index_bytes = val.parse().ok(),
-            "coproc-index-total-bytes" => inv.coproc_index_total_bytes = val.parse().ok(),
+            "coproc-index-bytes" => inv.coproc_index_bytes = number(key, val),
+            "coproc-index-total-bytes" => inv.coproc_index_total_bytes = number(key, val),
             "vec-filters" => inv.vec_filters = on_or_off(key, val),
             "coproc-ft" => inv.coproc_ft = on_or_off(key, val),
             "coproc" => {
@@ -492,23 +510,23 @@ fn parse_inventory(path: &str) -> Inventory {
                 }
             }
             "billing" => inv.billing = Some(val.to_string()),
-            "billing-retain-days" => inv.billing_retain_days = val.parse().ok(),
-            "controller" => inv.controller = val == "on",
+            "billing-retain-days" => inv.billing_retain_days = number(key, val),
+            "controller" => inv.controller = on_or_off(key, val),
             "placed-tenants" => inv.placed_tenants = on_or_off(key, val),
             "streams" => inv.streams = on_or_off(key, val),
             "chunked-strings" => inv.chunked_strings = on_or_off(key, val),
             "stream-groups" => inv.stream_groups = on_or_off(key, val),
             "reserve-coproc-rows" => inv.reserve_coproc_rows = on_or_off(key, val),
             "agent" => inv.agent = Some(val.to_string()),
-            "capacity" => inv.capacity_bytes = val.parse().ok(),
+            "capacity" => inv.capacity_bytes = number(key, val),
             "admin-token" => inv.admin_token = Some(val.to_string()),
-            "client-tls" => inv.client_tls = val == "on",
+            "client-tls" => inv.client_tls = on_or_off(key, val),
             "edge-san" => inv.edge_sans.push(val.to_string()),
             // Operator tunables (see the Inventory struct).
-            "wal-fsync-ms" => inv.wal_fsync_ms = val.parse().ok(),
-            "lag-soft-ms" => inv.lag_soft_ms = val.parse().ok(),
-            "lag-hard-ms" => inv.lag_hard_ms = val.parse().ok(),
-            "min-replicas" => inv.min_replicas = val.parse().ok(),
+            "wal-fsync-ms" => inv.wal_fsync_ms = number(key, val),
+            "lag-soft-ms" => inv.lag_soft_ms = number(key, val),
+            "lag-hard-ms" => inv.lag_hard_ms = number(key, val),
+            "min-replicas" => inv.min_replicas = number(key, val),
             "evictable-ns" => inv.evictable_ns = Some(val.to_string()),
             // Repeatable, and SPLIT ONCE: a value may contain '=' even though
             // none of today's do, and splitting on the last would silently
@@ -522,24 +540,24 @@ fn parse_inventory(path: &str) -> Inventory {
                     }
                 }
             }
-            "widowed-grace-ms" => inv.widowed_grace_ms = val.parse().ok(),
-            "max-conns" => inv.max_conns = val.parse().ok(),
-            "async-queue-cap" => inv.async_queue_cap = val.parse().ok(),
-            "cache-ttl-ms" => inv.cache_ttl_ms = val.parse().ok(),
-            "cache-max-bytes" => inv.cache_max_bytes = val.parse().ok(),
-            "fanout-timeout-ms" => inv.fanout_timeout_ms = val.parse().ok(),
-            "proxy-workers" => inv.proxy_workers = val.parse().ok(),
-            "rebalance-deadband" => inv.rebalance_deadband = val.parse().ok(),
-            "rebalance-execute" => inv.rebalance_execute = val == "on",
-            "poll-ms" => inv.ctl_poll_ms = val.parse().ok(),
-            "confirm" => inv.ctl_confirm = val.parse().ok(),
-            "lease-ttl-ms" => inv.ctl_lease_ttl_ms = val.parse().ok(),
-            "node-ready-s" => inv.node_ready_s = val.parse().ok(),
+            "widowed-grace-ms" => inv.widowed_grace_ms = number(key, val),
+            "max-conns" => inv.max_conns = number(key, val),
+            "async-queue-cap" => inv.async_queue_cap = number(key, val),
+            "cache-ttl-ms" => inv.cache_ttl_ms = number(key, val),
+            "cache-max-bytes" => inv.cache_max_bytes = number(key, val),
+            "fanout-timeout-ms" => inv.fanout_timeout_ms = number(key, val),
+            "proxy-workers" => inv.proxy_workers = number(key, val),
+            "rebalance-deadband" => inv.rebalance_deadband = number(key, val),
+            "rebalance-execute" => inv.rebalance_execute = on_or_off(key, val),
+            "poll-ms" => inv.ctl_poll_ms = number(key, val),
+            "confirm" => inv.ctl_confirm = number(key, val),
+            "lease-ttl-ms" => inv.ctl_lease_ttl_ms = number(key, val),
+            "node-ready-s" => inv.node_ready_s = number(key, val),
             // Multi-host placement (see the Inventory struct). Omit them all
             // and the fleet is single-host, byte for byte as before.
             "ssh-user" => inv.ssh_user = Some(val.to_string()),
             "ssh-key" => inv.ssh_key = Some(val.to_string()),
-            "ssh-sudo" => inv.ssh_sudo = val == "on",
+            "ssh-sudo" => inv.ssh_sudo = on_or_off(key, val),
             "proxy-host" => inv.proxy_hosts.push(val.to_string()),
             "cp-host" => inv.cp_hosts.push(val.to_string()),
             // `zone <host> <name>`. Malformed lines DIE rather than being
@@ -561,13 +579,13 @@ fn parse_inventory(path: &str) -> Inventory {
             "backup-every" => inv.backup_every = Some(val.to_string()),
             "backup-verify-every" => inv.backup_verify_every = Some(val.to_string()),
             "backup-rehearse-every" => inv.backup_rehearse_every = Some(val.to_string()),
-            "backup-keep" => inv.backup_keep = val.parse().ok(),
+            "backup-keep" => inv.backup_keep = number(key, val),
             "backup-host" => inv.backup_host = Some(val.to_string()),
             "backup-listen" => inv.backup_listen = Some(val.to_string()),
             // Declares this fleet THROWAWAY: a non-release flintctl may
             // mutate it. Absent means a real cluster, which is the safe
             // default and the one every existing inventory already has.
-            "disposable" => inv.disposable = val == "on",
+            "disposable" => inv.disposable = on_or_off(key, val),
             other => panic!("inventory: unknown key {other:?}"),
         }
     }

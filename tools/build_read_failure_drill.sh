@@ -46,6 +46,9 @@ cargo build --release -q -p flint-server -p flint-proxy -p flint-controlplane \
   -p flint-controller -p flint-ctl --features flint-server/rocks \
   || { echo "FAIL: build"; exit 1; }
 
+# `controller off`: the line read `controller 127.0.0.1:6506`, which flintctl
+# took as off and now refuses (BUG-0299); the drill has always run without one.
+#
 # TWO members, not one. `upgrade` refuses with "need at least one replica",
 # and arm A caught that on the first run of this drill -- which is the negative
 # control earning its place: a single-member pair would have made arm B pass
@@ -56,7 +59,7 @@ statedir $STATE
 bins ./target/release
 cp 127.0.0.1:6504
 pair 127.0.0.1:6502,127.0.0.1:6503
-controller 127.0.0.1:6506
+controller off
 proxy 127.0.0.1:6505
 proxy-advertise 127.0.0.1:6505
 INVEOF
