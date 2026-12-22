@@ -298,6 +298,14 @@ struct Node {
     /// See [`Node::converged`] for why the pair is carried.
     lag_ms: Option<u64>,
     lag_soft_ms: Option<u64>,
+    /// How far this copy has got, two ways (BUG-0305). `last_applied` is a
+    /// replica's cursor, counted in its master's sequence numbers;
+    /// `latest_seq` is the copy's own. Which one places it in the pair's
+    /// stream depends on whether it last served or followed: see [`held`].
+    latest_seq: Option<u64>,
+    last_applied: Option<u64>,
+    /// The address it follows (`replica_of:`), `None` for `-`.
+    follows: Option<String>,
 }
 
 /// The lag band to fall back on when a seat does not report `lag_soft_ms`
@@ -525,6 +533,56 @@ fn remembered_lineage_holder<'a>(
     })
 }
 
+/// How much of the pair's stream `n` holds, in the numbering its last master
+/// wrote (BUG-0305). A replica's cursor counts in that numbering already. The
+/// master's own copy, fenced and now calling itself a replica, holds its
+/// `latest_seq`: a self-fence flips it read-only and leaves `last_applied`
+/// naming a position from some earlier life as a replica.
+///
+/// `None` ranks below any that can be placed: a build that reports neither
+/// number, or a replica following another REPLICA of the pair, whose cursor
+/// counts in that one's numbering and can be compared with nobody's here.
+fn held(n: &Node, states: &[Node], last_master: Option<&(String, u32)>) -> Option<u64> {
+    let chained = n.follows.as_ref().is_some_and(|up| {
+        last_master.is_some_and(|(m, _)| m != up) && states.iter().any(|o| o.addr == *up)
+    });
+    if chained {
+        return None;
+    }
+    let was_master = last_master.is_some_and(|(a, e)| *a == n.addr && *e == n.epoch)
+        || (n.live_replicas > 0 && n.follows.is_none());
+    if was_master {
+        n.latest_seq
+    } else {
+        n.last_applied
+    }
+}
+
+/// Which survivor to promote: the highest epoch, then the copy that holds the
+/// most, then the lowest address.
+///
+/// The middle term is BUG-0305. Without it a pair of three whose master died
+/// promoted whichever replica had the lower address, and one that was behind
+/// took the pair back to where it stood, losing every acknowledged write the
+/// other replica held; that one was then re-seeded from it.
+///
+/// The address still settles equal copies, so controllers in an HA set agree
+/// (ADR-0004). Two that read a copy still draining its socket could differ;
+/// `confirm` ticks after the master's death is far longer than that, and the
+/// fencing record and the same-epoch fence rule settle it if they do.
+fn freshest_survivor<'a>(
+    states: &'a [Node],
+    last_master: Option<&(String, u32)>,
+) -> Option<&'a Node> {
+    states.iter().filter(|n| n.promotable()).max_by_key(|n| {
+        (
+            n.epoch,
+            held(n, states, last_master),
+            std::cmp::Reverse(n.addr.as_str()),
+        )
+    })
+}
+
 /// ADR-0018 moved lease renewal OUT of the controller entirely. The renewer
 /// that lived here (#168's decoupling) kept the fence anchored to this one
 /// process: five scale runs in a row turned some flavour of controller
@@ -547,6 +605,9 @@ fn observe(addr: &str) -> Node {
         seq_lag: None,
         lag_ms: None,
         lag_soft_ms: None,
+        latest_seq: None,
+        last_applied: None,
+        follows: None,
     };
     // MATCH, NOT `let ... else`, so the reason survives (OPS-0181). The
     // binding form discarded the io::Error, which is the one thing that says
@@ -609,6 +670,9 @@ fn apply_flintinfo(node: &mut Node, body: &str) {
             "seq_lag" => node.seq_lag = v.parse().ok(),
             "lag_ms" => node.lag_ms = v.parse().ok(),
             "lag_soft_ms" => node.lag_soft_ms = v.parse().ok(),
+            "latest_seq" => node.latest_seq = v.parse().ok(),
+            "last_applied" => node.last_applied = v.parse().ok(),
+            "replica_of" => node.follows = (v != "-").then(|| v.to_string()),
             "role_epoch" => {
                 node.epoch = v
                     .trim_matches(|c| c == '(' || c == ')')
@@ -741,6 +805,10 @@ struct Pair {
     /// in the case that matters: when the master dies, the remembered holder
     /// is the corpse (#191).
     last_insync: Vec<(String, u32)>,
+    /// (addr, epoch) of the master last seen serving, or promoted by this
+    /// controller. It says whose own sequence numbers the replicas' cursors
+    /// count in, which is what [`held`] compares by.
+    last_master: Option<(String, u32)>,
     /// A scheduled snapshot of this pair is still running on its own thread.
     /// At most one in flight per pair; the SWEEP never waits on it (#172).
     snapshot_inflight: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -768,6 +836,7 @@ impl Pair {
             dark_streak: 0,
             last_snapshot: Instant::now(),
             last_insync: Vec::new(),
+            last_master: None,
             snapshot_inflight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             slots,
         }
@@ -905,6 +974,7 @@ impl Pair {
         if let Some(legit) = legit {
             let legit_addr = legit.addr.clone();
             let legit_converged = legit.converged();
+            self.last_master = Some((legit_addr.clone(), legit.epoch));
             self.no_master_streak = 0;
             self.no_master_ticks.clear();
             self.slow_since = None;
@@ -1255,16 +1325,13 @@ impl Pair {
             }
         }
 
-        // Survivor = PROMOTABLE node with the highest epoch; ties by lowest
-        // address (deterministic across the HA set). Promotable rather than
+        // Survivor = PROMOTABLE node with the highest epoch, then the copy
+        // that holds the most (BUG-0305), ties by lowest address
+        // (deterministic across the HA set). Promotable rather than
         // merely reachable because a node re-seeding from scratch answers
         // now (#176) while holding a partial copy at epoch 0 — see
         // `Node::promotable`.
-        let Some(survivor) = states
-            .iter()
-            .filter(|n| n.promotable())
-            .max_by_key(|n| (n.epoch, std::cmp::Reverse(n.addr.as_str())))
-        else {
+        let Some(survivor) = freshest_survivor(&states, self.last_master.as_ref()) else {
             let (id, label) = (cfg.id.clone(), self.label.clone());
             self.page(format_args!(
                 "[{id}][{label}] no promotable node in the pair — cannot fail over. PAGE."
@@ -1412,6 +1479,7 @@ impl Pair {
                 // restarts here, and the member this promotion just fenced
                 // must never be remembered as a holder at the new epoch.
                 self.last_insync = vec![(survivor.addr.clone(), next)];
+                self.last_master = Some((survivor.addr.clone(), next));
                 self.no_master_streak = 0;
                 // TELL THE OTHER MEMBERS WHERE THE ROLE WENT (BUG-0076).
                 //
@@ -2357,7 +2425,69 @@ mod tests {
             // not about lag. The band itself is exercised by converged_*.
             lag_ms: None,
             lag_soft_ms: Some(500),
+            latest_seq: None,
+            last_applied: None,
+            follows: None,
         }
+    }
+
+    /// BUG-0305: the survivor that holds the most, not the lowest address.
+    #[test]
+    fn the_survivor_that_holds_the_most_is_promoted() {
+        let replica = |addr: &str, epoch, at| Node {
+            last_applied: at,
+            latest_seq: Some(9_999), // its own numbering, never compared
+            follows: Some("m:1".into()),
+            ..node(addr, epoch, 0, None)
+        };
+        let pick = |s: &[Node], m: Option<(&str, u32)>| {
+            let m = m.map(|(a, e)| (a.to_string(), e));
+            freshest_survivor(s, m.as_ref()).map(|n| n.addr.clone())
+        };
+        let behind = replica("b:1", 1, Some(50));
+        let ahead = replica("c:1", 1, Some(100));
+        assert_eq!(pick(&[behind, ahead], None).as_deref(), Some("c:1"));
+
+        let (b, c) = (replica("b:1", 1, Some(100)), replica("c:1", 1, Some(100)));
+        assert_eq!(pick(&[c, b], None).as_deref(), Some("b:1"), "equal copies");
+
+        let (b, c) = (replica("b:1", 2, Some(5)), replica("c:1", 1, Some(100)));
+        assert_eq!(
+            pick(&[b, c], None).as_deref(),
+            Some("b:1"),
+            "the epoch first"
+        );
+
+        let (b, c) = (replica("b:1", 1, None), replica("c:1", 1, Some(1)));
+        assert_eq!(
+            pick(&[b, c], None).as_deref(),
+            Some("c:1"),
+            "unknown is last"
+        );
+
+        // Following b, not the master: its cursor is in b's numbering.
+        let chained = Node {
+            follows: Some("b:1".into()),
+            ..replica("c:1", 1, Some(900))
+        };
+        let s = [replica("b:1", 1, Some(100)), chained];
+        assert_eq!(pick(&s, Some(("m:1", 1))).as_deref(), Some("b:1"));
+
+        // The master itself, self-fenced: its cursor is from an earlier life,
+        // and its own numbering is the one the replica's cursor counts in.
+        let fenced = || Node {
+            latest_seq: Some(200),
+            last_applied: Some(3),
+            ..node("m:1", 1, 0, None)
+        };
+        let s = [replica("b:1", 1, Some(150)), fenced()];
+        assert_eq!(pick(&s, Some(("m:1", 1))).as_deref(), Some("m:1"));
+        let s = [replica("b:1", 1, Some(200)), fenced()];
+        assert_eq!(
+            pick(&s, Some(("m:1", 1))).as_deref(),
+            Some("b:1"),
+            "drained"
+        );
     }
 
     /// A node reporting a live replica that is BEHIND by `lag_ms` — what
@@ -2876,6 +3006,9 @@ mod promote_evidence_tests {
             seq_lag: None,
             lag_ms: None,
             lag_soft_ms: None,
+            latest_seq: None,
+            last_applied: None,
+            follows: None,
         };
         apply_flintinfo(&mut n, "role:master\nrole_epoch:0,65\n");
         assert_eq!(n.role, "master");

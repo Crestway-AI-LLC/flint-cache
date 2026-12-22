@@ -301,14 +301,50 @@ fn digestify(t: String) -> String {
     }
 }
 
+/// Stop, naming the file, rather than run on an empty registry in its place.
+fn refuse_to_start(path: &std::path::Path, why: &str) -> ! {
+    panic!(
+        "flint-controlplane: the registry {} {why}\n  \
+         Refusing to start rather than run with an EMPTY registry, which every proxy \
+         would be pushed and the next change would write over this file. Restore it \
+         from a backup, or start against a different --state path.",
+        path.display()
+    )
+}
+
+/// Say a save was refused, at most once a minute: the caller is answered every
+/// time, and a full disk is no place for a line per attempt.
+fn log_refused_save(e: &std::io::Error) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else { return };
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+        *last = Some(std::time::Instant::now());
+        elog!(
+            "flint-controlplane: the registry could not be saved: {e} -- the change was \
+             refused, and so is every change until a save succeeds"
+        );
+    }
+}
+
 impl State {
     pub fn load_or_new(path: PathBuf) -> Self {
         let mut s = State {
             path: Some(path.clone()),
             ..Default::default()
         };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return s;
+        // NO FILE IS A NEW CONTROL PLANE. ANY OTHER FAILURE STOPS IT
+        // (BUG-0304). Every read error used to be taken for a missing file, so
+        // a file it could not open, or one damaged byte that is not UTF-8,
+        // started an EMPTY registry: every proxy was pushed no pairs and no
+        // tenants, and the next change wrote that over the real file.
+        let raw = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return s,
+            Err(e) => refuse_to_start(&path, &format!("cannot be read: {e}")),
+        };
+        let raw = match String::from_utf8(raw) {
+            Ok(t) => t,
+            Err(e) => refuse_to_start(&path, &format!("is damaged: {e}")),
         };
         // ADR-0032 STEP 2, THE READING HALF, SHIPPED A RELEASE AHEAD OF THE
         // WRITING HALF -- WHICH IS THE WHOLE POINT OF IT BEING HERE ALONE.
@@ -382,6 +418,12 @@ impl State {
                     path.display()
                 ),
             }
+        }
+        // Not JSON, so it must be the line format, whose first line is always
+        // `version <n>`. Anything else is a damaged file, and the parser below
+        // skips every line it does not know, so it would load as empty.
+        if !raw.is_empty() && !raw.starts_with("version ") {
+            refuse_to_start(&path, "starts like neither registry format");
         }
         for line in raw.lines() {
             let mut parts = line.split(' ');
@@ -519,11 +561,28 @@ impl State {
         serde_json::to_string_pretty(self).map_err(std::io::Error::other)
     }
 
-    /// Bump the version and persist atomically (temp + fsync + rename).
-    /// Every mutation goes through here — an un-persisted version can never
-    /// be observed by a subscriber.
-    pub fn commit(&mut self) -> std::io::Result<u64> {
-        self.version += 1;
+    /// Apply `m`, bump the version and persist atomically (temp + fsync +
+    /// rename). Every durable mutation goes through here.
+    ///
+    /// SAVED FIRST, THEN TRUE (BUG-0302). The change is made to a copy, and
+    /// the copy becomes the state only once it is on disk. It used to be made
+    /// in place by the caller, before a `commit()` that could fail: the caller
+    /// answered an error, and the refused change stayed in memory, was pushed
+    /// to every proxy by the next look a watch took (within 500 ms), was
+    /// answered OK if retried, and was gone after a restart.
+    pub fn commit(&mut self, m: crate::registry::Mutation) -> std::io::Result<u64> {
+        let mut next = self.clone();
+        next.apply_mutation(m);
+        next.version += 1;
+        if let Err(e) = next.save() {
+            log_refused_save(&e);
+            return Err(e);
+        }
+        *self = next;
+        Ok(self.version)
+    }
+
+    fn save(&self) -> std::io::Result<()> {
         if let Some(path) = &self.path {
             let tmp = path.with_extension("tmp");
             {
@@ -533,7 +592,7 @@ impl State {
             }
             std::fs::rename(&tmp, path)?;
         }
-        Ok(self.version)
+        Ok(())
     }
 
     // `admin_digests` used to live here as a method and is now
@@ -700,7 +759,8 @@ mod tests {
         let (_, _, _, _, exc1, _) = s.snapshot_for("p1");
         assert_eq!(exc1, "acme:102:1");
         // Runs survive the line-format round-trip.
-        s.commit().expect("commit");
+        s.version += 1;
+        s.save().expect("save");
         let r = State::load_or_new(dir.0.join("state"));
         assert_eq!(
             r.exceptions,
@@ -776,7 +836,8 @@ mod tests {
         s.proxies.push("p1:7000".into());
         s.proxies.push("p2:7000".into());
         s.tenants.insert(want.name.clone(), want.clone());
-        s.commit().expect("commit");
+        s.version += 1;
+        s.save().expect("save");
 
         let back = State::load_or_new(path);
         let got = back.tenants.get("acme").expect("the tenant reloads");
@@ -1048,7 +1109,8 @@ mod tests {
         std::fs::write(&path, line_format(&before)).expect("write the old format");
 
         let mut s = State::load_or_new(path.clone());
-        s.commit().expect("commit");
+        s.version += 1;
+        s.save().expect("save");
 
         let raw = std::fs::read_to_string(&path).expect("read back");
         assert!(
@@ -1128,6 +1190,62 @@ mod tests {
         let _ = State::load_or_new(path);
     }
 
+    /// BUG-0304. Read errors other than "no such file" were taken for a new
+    /// control plane, and so was damage the line parser skipped.
+    #[test]
+    fn only_a_missing_file_is_a_new_control_plane() {
+        let dir = TempDir::new("unreadable");
+        let path = dir.0.join("state");
+        assert!(State::load_or_new(path.clone()).pairs.is_empty(), "no file");
+
+        a_full_registry_at(&path);
+        let good = std::fs::read(&path).expect("read");
+        let refuses = |what: &str| {
+            let p = path.clone();
+            let got = std::panic::catch_unwind(move || State::load_or_new(p));
+            assert!(got.is_err(), "{what}: loaded instead of refusing");
+        };
+        for (what, at) in [
+            ("a byte that is not UTF-8", good.len() / 2),
+            ("the first", 0),
+        ] {
+            let mut bad = good.clone();
+            bad[at] = 0xff;
+            std::fs::write(&path, &bad).expect("write");
+            refuses(what);
+        }
+        std::fs::write(&path, vec![0u8; good.len()]).expect("write");
+        refuses("a file of zeros, which is valid UTF-8");
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("mkdir");
+        refuses("a path that cannot be read");
+    }
+
+    /// BUG-0302. A change whose save fails is not made.
+    #[test]
+    fn a_refused_save_leaves_the_state_as_it_was() {
+        use crate::registry::Mutation;
+        let dir = TempDir::new("refusedsave");
+        let path = dir.0.join("state");
+        let mut s = State::load_or_new(path.clone());
+        s.commit(Mutation::AddProxy("p1:1".into())).expect("saved");
+        std::fs::create_dir(path.with_extension("tmp")).expect("block the save");
+
+        assert!(s.commit(Mutation::AddProxy("p2:1".into())).is_err());
+        assert_eq!((s.version, s.proxies.len()), (1, 1), "nothing changed");
+        assert_eq!(State::load_or_new(path.clone()).proxies, s.proxies);
+
+        std::fs::remove_dir(path.with_extension("tmp")).expect("unblock");
+        assert_eq!(s.commit(Mutation::AddProxy("p2:1".into())).ok(), Some(2));
+        assert_eq!(State::load_or_new(path).proxies, s.proxies);
+    }
+
+    fn a_full_registry_at(path: &std::path::Path) {
+        let mut s = a_full_registry();
+        s.path = Some(path.to_path_buf());
+        s.save().expect("save");
+    }
+
     // `both_state_types_render_the_same_snapshot` was here and is DELETED,
     // deliberately, rather than carried forward green.
     //
@@ -1169,8 +1287,8 @@ mod tests {
                 over_quota: false,
             },
         );
-        let v = s.commit().expect("commit");
-        assert_eq!(v, 1);
+        s.version += 1;
+        s.save().expect("save");
 
         let loaded = State::load_or_new(path.clone());
         assert_eq!(loaded.version, 1);

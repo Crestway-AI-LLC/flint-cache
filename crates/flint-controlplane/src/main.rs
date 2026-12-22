@@ -12,8 +12,8 @@
 //! Snapshot push (the xDS pattern over RESP framing): a proxy subscribes
 //! with `CPWATCH <its-addr> <last-version>`; the connection is hijacked and
 //! the control plane pushes a filtered snapshot — the shared pair topology
-//! plus ONLY that proxy's assigned tenants — whenever the version advances,
-//! reading an ACK per push. The filtering is the sub-group boundary
+//! plus ONLY that proxy's assigned tenants — at once and whenever the version
+//! advances, reading an ACK per push. The filtering is the sub-group boundary
 //! (design.md §2.1): a proxy never holds tokens it does not serve.
 //!
 //! Admin API (RESP):
@@ -255,14 +255,12 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
                 return err("state lock");
             };
             // THE CONDITION STAYS IN DISPATCH, the change does not. Calling
-            // apply_mutation unconditionally would be correct -- AddProxy
+            // commit unconditionally would be correct -- AddProxy
             // re-checks containment -- and would still commit, bump the
             // version and wake every proxy's watch loop for a no-op.
             if !st.proxies.contains(&addr) {
-                st.apply_mutation(registry::Mutation::AddProxy(addr));
-                match st.commit() {
-                    Ok(_) => {}
-                    Err(e) => return err(&format!("persist: {e}")),
+                if let Err(e) = st.commit(registry::Mutation::AddProxy(addr)) {
+                    return err(&format!("persist: {e}"));
                 }
                 shared.changed.notify_all();
             }
@@ -289,10 +287,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             // Now there is one. A retired proxy must not linger in any
             // tenant's subset and the hole it leaves must be refilled, and
             // what that sentence means is `Mutation::DelProxy`.
-            st.apply_mutation(registry::Mutation::DelProxy(addr.clone()));
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::DelProxy(addr.clone())) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             Value::Simple(format!("OK retired {addr}"))
@@ -312,10 +308,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             // happens, `AddPair` decides what happening means -- including
             // padding `ranges` so the two vectors stay the same length.
             if !st.pairs.contains(&pair) {
-                st.apply_mutation(registry::Mutation::AddPair { nodes: pair, range });
-                match st.commit() {
-                    Ok(_) => {}
-                    Err(e) => return err(&format!("persist: {e}")),
+                if let Err(e) = st.commit(registry::Mutation::AddPair { nodes: pair, range }) {
+                    return err(&format!("persist: {e}"));
                 }
                 shared.changed.notify_all();
             }
@@ -340,10 +334,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if idx >= st.pairs.len() {
                 return err("no such pair index");
             }
-            st.apply_mutation(registry::Mutation::SetPair { idx, nodes });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::SetPair { idx, nodes }) {
+                return err(&format!("persist: {e}"));
             }
             // The mirror is re-derived, not repointed a second time: BUG-0151
             // was this arm updating `st.leases` and leaving `lf.entries`
@@ -395,16 +387,14 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             // `Mutation::AddTenant`. Two literals of "what a new tenant is" is
             // how BUG-0152's pair of flags came to be written in one place and
             // not the other.
-            st.apply_mutation(registry::Mutation::AddTenant {
+            if let Err(e) = st.commit(registry::Mutation::AddTenant {
                 name,
                 token,
                 ns,
                 subset,
                 pair,
-            });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             Value::Simple(reply)
@@ -427,10 +417,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             let Some(ns) = st.tenants.get(&name).map(|t| t.ns.clone()) else {
                 return err("no such tenant");
             };
-            st.apply_mutation(registry::Mutation::DelTenant { name: name.clone() });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::DelTenant { name: name.clone() }) {
+                return err(&format!("persist: {e}"));
             }
             drop(st);
             if let Ok(mut usage) = shared.usage.lock() {
@@ -459,10 +447,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
                 list => list.split(',').map(String::from).collect(),
             };
             let placed = subset.len();
-            st.apply_mutation(registry::Mutation::SetSubset { name, subset });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::SetSubset { name, subset }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             // Say what happened. `+OK` after setting a subset to `-` looks
@@ -502,10 +488,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             let Some(pair) = pair.filter(|p| (*p as usize) < st.pairs.len()) else {
                 return err("owner is neither a pair index nor a member address");
             };
-            st.apply_mutation(registry::Mutation::SetSlotOwner { ns, slot, pair });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::SetSlotOwner { ns, slot, pair }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -534,10 +518,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if !crate::tenant::covers_slot(&st.exceptions, &ns, slot) {
                 return err("no such exception");
             }
-            st.apply_mutation(registry::Mutation::ClearSlotOwner { ns, slot });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::ClearSlotOwner { ns, slot }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -572,12 +554,10 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             let Ok(mut st) = shared.state.lock() else {
                 return err("state lock");
             };
-            st.apply_mutation(registry::Mutation::ConsolidateSlots);
-            let rows = st.exceptions.len();
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::ConsolidateSlots) {
+                return err(&format!("persist: {e}"));
             }
+            let rows = st.exceptions.len();
             shared.changed.notify_all();
             Value::Integer(rows as i64)
         }
@@ -602,10 +582,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if !st.tenants.contains_key(&name) {
                 return err("no such tenant");
             }
-            st.apply_mutation(registry::Mutation::SetAsyncWrites { name, on });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::SetAsyncWrites { name, on }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -625,10 +603,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if !st.tenants.contains_key(&name) {
                 return err("no such tenant");
             }
-            st.apply_mutation(registry::Mutation::SetFederated { name, on });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::SetFederated { name, on }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -650,10 +626,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if !st.tenants.contains_key(&name) {
                 return err("no such tenant");
             }
-            st.apply_mutation(registry::Mutation::SetReplicaReads { name, on });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::SetReplicaReads { name, on }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -677,10 +651,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if !st.tenants.contains_key(&name) {
                 return err("no such tenant");
             }
-            st.apply_mutation(registry::Mutation::SetLocalCache { name, on });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::SetLocalCache { name, on }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -702,14 +674,12 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if !st.tenants.contains_key(&name) {
                 return err("no such tenant");
             }
-            st.apply_mutation(registry::Mutation::SetQuota {
+            if let Err(e) = st.commit(registry::Mutation::SetQuota {
                 name,
                 ops_per_sec: ops,
                 max_bytes: bytes,
-            });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -739,10 +709,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             let Ok(mut st) = shared.state.lock() else {
                 return err("state lock");
             };
-            st.apply_mutation(registry::Mutation::SetFamily { prefix, endpoints });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::SetFamily { prefix, endpoints }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -754,12 +722,10 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             let Ok(mut st) = shared.state.lock() else {
                 return err("state lock");
             };
-            st.apply_mutation(registry::Mutation::ClearFamily {
+            if let Err(e) = st.commit(registry::Mutation::ClearFamily {
                 prefix: prefix.to_ascii_uppercase(),
-            });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -793,10 +759,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if !st.tenants.contains_key(&name) {
                 return err("no such tenant");
             }
-            st.apply_mutation(registry::Mutation::SetOverQuota { name, on });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::SetOverQuota { name, on }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -822,10 +786,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if !st.tenants.contains_key(&name) {
                 return err("no such tenant");
             }
-            st.apply_mutation(registry::Mutation::RotateToken { name, new });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::RotateToken { name, new }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             Value::Simple("OK rotated (both tokens valid until CPDROPPREV)".into())
@@ -840,10 +802,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             if !st.tenants.contains_key(&name) {
                 return err("no such tenant");
             }
-            st.apply_mutation(registry::Mutation::DropPrev { name });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(registry::Mutation::DropPrev { name }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -969,13 +929,11 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             let name = name.clone();
             let new_plain = flint_tls::mint_token();
             let new_digest = flint_tls::sha256_hex(new_plain.as_bytes());
-            st.apply_mutation(registry::Mutation::RotateToken {
+            if let Err(e) = st.commit(registry::Mutation::RotateToken {
                 name,
                 new: new_digest,
-            });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             Value::Bulk(Some(new_plain.into_bytes()))
@@ -1017,10 +975,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
                 "async-writes" => registry::Mutation::SetAsyncWrites { name, on },
                 _ => return err("unknown setting (replica-reads|near-cache|async-writes)"),
             };
-            st.apply_mutation(mutation);
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            if let Err(e) = st.commit(mutation) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             ok()
@@ -1080,13 +1036,11 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             }
             let new_plain = flint_tls::mint_token();
             let prev = st.admin_token.clone();
-            st.apply_mutation(registry::Mutation::SetAdmin {
+            if let Err(e) = st.commit(registry::Mutation::SetAdmin {
                 token: Some(new_plain.clone()),
                 prev,
-            });
-            match st.commit() {
-                Ok(_) => {}
-                Err(e) => return err(&format!("persist: {e}")),
+            }) {
+                return err(&format!("persist: {e}"));
             }
             shared.changed.notify_all();
             Value::Bulk(Some(new_plain.into_bytes()))
@@ -1107,10 +1061,8 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             // that is not there must not commit, bump or wake anyone.
             if st.admin_prev.is_some() {
                 let token = st.admin_token.clone();
-                st.apply_mutation(registry::Mutation::SetAdmin { token, prev: None });
-                match st.commit() {
-                    Ok(_) => {}
-                    Err(e) => return err(&format!("persist: {e}")),
+                if let Err(e) = st.commit(registry::Mutation::SetAdmin { token, prev: None }) {
+                    return err(&format!("persist: {e}"));
                 }
                 shared.changed.notify_all();
             }
@@ -1297,9 +1249,7 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
                     Value::Error(format!("SUPERSEDED {master}"))
                 };
             }
-            st.apply_mutation(registry::Mutation::LeaseAdopt { addr: addr.clone() });
-            if let Err(e) = st.commit() {
-                st.leases.pop();
+            if let Err(e) = st.commit(registry::Mutation::LeaseAdopt { addr: addr.clone() }) {
                 return err(&format!("persist: {e}"));
             }
             publish_lease_mirror(shared, &st);
@@ -1340,7 +1290,14 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             // it had been superseded by the peer it had just replaced
             // (BUG-0065). Symmetric keys mean the write and the read cannot
             // land on different rows, whatever is in the table.
-            st.apply_mutation(registry::Mutation::Fence { addr: addr.clone() });
+            //
+            // ONE bump, from commit(), where there used to be two. `Fence`
+            // sets the promoted hint the second bump existed to publish, and
+            // the Raft path has always bumped once for this verb; every caller
+            // relies only on the bump waking proxies parked in CPWATCH.
+            if let Err(e) = st.commit(registry::Mutation::Fence { addr: addr.clone() }) {
+                return err(&format!("persist: {e}"));
+            }
             // READ THE GENERATION BACK rather than predicting it: the mirror
             // below must carry what the record now says, and `Fence` is what
             // decides that. Membership was checked under this same lock, so a
@@ -1349,13 +1306,6 @@ fn handle(shared: &Shared, args: &[Vec<u8>]) -> Value {
             let Some(g) = lease_row_index(&st.leases, &addr).map(|i| st.leases[i].2) else {
                 return err("fence recorded no lease row");
             };
-            // ONE bump, from commit(), where there used to be two. `Fence`
-            // sets the promoted hint the second bump existed to publish, and
-            // the Raft path has always bumped once for this verb; every caller
-            // relies only on the bump waking proxies parked in CPWATCH.
-            if let Err(e) = st.commit() {
-                return err(&format!("persist: {e}"));
-            }
             // The mirror is the durable rows, copied. The containment key
             // that used to be spelled here as well is now asked once, inside
             // `Fence` -- three agreeing spellings of one lookup was how
@@ -1644,11 +1594,6 @@ fn serve(mut stream: flint_tls::Stream, shared: Arc<Shared>) -> std::io::Result<
                             .and_then(|r| std::str::from_utf8(r).ok())
                             .unwrap_or("")
                             .to_string();
-                        let last: u64 = args
-                            .get(2)
-                            .and_then(|r| std::str::from_utf8(r).ok())
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
                         if proxy.is_empty() {
                             encode(&err("CPWATCH <proxy-addr> [last-version]"), &mut out);
                             stream.write_all(&out)?;
@@ -1656,7 +1601,16 @@ fn serve(mut stream: flint_tls::Stream, shared: Arc<Shared>) -> std::io::Result<
                         }
                         buf.drain(..consumed);
                         stream.write_all(&out)?;
-                        return watch(stream, &shared, proxy, last, WATCH_KEEPALIVE);
+                        // THE PROXY'S <last-version> IS NOT USED (BUG-0303).
+                        // It counts versions of whatever registry the proxy
+                        // last heard from, and this process may have started
+                        // from an older file: the version then runs behind the
+                        // proxy's, and every change up to it was answered OK
+                        // and pushed to nobody. So each subscription begins
+                        // with the snapshot as it stands. The Raft seats do
+                        // use the argument: there the log orders versions, and
+                        // a follower that is behind must not push its old view.
+                        return watch(stream, &shared, proxy, 0, WATCH_KEEPALIVE);
                     }
                     let reply = handle(&shared, &args);
                     encode(&reply, &mut out);
@@ -1806,11 +1760,16 @@ fn main() -> std::io::Result<()> {
         && let Some(t) = arg("--admin-token")
     {
         let prev = state.admin_prev.clone();
-        state.apply_mutation(registry::Mutation::SetAdmin {
+        let seed = registry::Mutation::SetAdmin {
             token: Some(t),
             prev,
-        });
-        let _ = state.commit();
+        };
+        // Not saved, the token is still this process's: it came from the flag,
+        // which seeds the same one on the next boot, and running without it
+        // would leave the fleet with no operator credential.
+        if state.commit(seed.clone()).is_err() {
+            state.apply_mutation(seed);
+        }
     }
     elog!(
         "flint-controlplane: state {path} (version {}, {} proxies, {} pairs, {} tenants)",

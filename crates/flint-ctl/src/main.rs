@@ -7375,14 +7375,12 @@ fn add_replica(inv: &Inventory, inventory_path: &str, pair_ref: &str, new: &str)
         "new replica up"
     );
     let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if info_field(&master, &tls, "seq_lag:").as_deref() == Some("0") {
-            break;
-        }
+    let mut mark = None;
+    while !has_caught_up(new, &master, &tls, &mut mark) {
         assert!(Instant::now() < deadline, "new replica never converged");
         std::thread::sleep(Duration::from_millis(300));
     }
-    eprintln!("  new replica converged (seq_lag 0)");
+    eprintln!("  new replica converged");
 
     let mut members = inv.pairs[pair_idx].clone();
     members.push(new.to_string());
@@ -7466,14 +7464,12 @@ fn swap_node(inv: &Inventory, inventory_path: &str, bad: &str, new: &str) {
 
     // Wait for full convergence before the seat changes hands.
     let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if info_field(&master, &tls, "seq_lag:").as_deref() == Some("0") {
-            break;
-        }
+    let mut mark = None;
+    while !has_caught_up(new, &master, &tls, &mut mark) {
         assert!(Instant::now() < deadline, "replacement never converged");
         std::thread::sleep(Duration::from_millis(300));
     }
-    eprintln!("  replacement converged (seq_lag 0)");
+    eprintln!("  replacement converged");
 
     // The pair id is the stable identity; membership floats.
     let new_members: Vec<String> = inv.pairs[pair_idx]
@@ -8138,12 +8134,15 @@ fn roll_node(
     // OR time lag comfortably inside the healthy band. The master-phase
     // DRAIN check stays strictly seq_lag==0 — writes are fenced off there.
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut mark = None;
     loop {
+        // The seat rolled, not only the pair's freshest replica (BUG-0305).
+        let seat = has_caught_up(addr, master, &tls, &mut mark);
         let seq0 = info_field(master, &tls, "seq_lag:").as_deref() == Some("0");
         let time_ok = info_field(master, &tls, "lag_ms:")
             .and_then(|v| v.parse::<u64>().ok())
             .is_some_and(|ms| ms < 500);
-        if seq0 || time_ok {
+        if seat && (seq0 || time_ok) {
             return Ok(());
         }
         if Instant::now() > deadline {
@@ -8175,6 +8174,75 @@ fn roll_node(
     }
 }
 
+/// A member's place in the pair's stream: its role epoch, then its replication
+/// cursor. `None` unless it answers as a replica.
+fn replica_position(addr: &str, tls: &Option<Arc<flint_tls::ClientConfig>>) -> Option<(u32, u64)> {
+    if info_field(addr, tls, "role:").as_deref() != Some("replica") {
+        return None;
+    }
+    Some((
+        info_field(addr, tls, "role_epoch:").and_then(|e| epoch_counter(&e))?,
+        info_field(addr, tls, "last_applied:")?.parse().ok()?,
+    ))
+}
+
+/// How far behind a seat may run and still count as caught up.
+const CAUGHT_UP_WITHIN: Duration = Duration::from_secs(2);
+
+/// Whether `seat` holds everything `master` did a moment ago: called in a
+/// loop, it marks where the master stands and answers true once the seat has
+/// passed the mark. A mark not reached in [`CAUGHT_UP_WITHIN`] is taken again.
+///
+/// ASKED OF THE SEAT (BUG-0305). The master's `seq_lag` and `lag_ms` describe
+/// its FRESHEST replica, so on a pair of three they read zero while the seat
+/// being waited for has nothing. And against a mark, not the master's present
+/// position, which under live writes no replica is ever at.
+fn has_caught_up(
+    seat: &str,
+    master: &str,
+    tls: &Option<Arc<flint_tls::ClientConfig>>,
+    mark: &mut Option<(u64, Instant)>,
+) -> bool {
+    let at = replica_position(seat, tls).map(|(_, at)| at);
+    if matches!((at, *mark), (Some(at), Some((m, _))) if at >= m) {
+        return true;
+    }
+    if mark.is_none_or(|(_, taken)| taken.elapsed() >= CAUGHT_UP_WITHIN) {
+        *mark = info_field(master, tls, "latest_seq:")
+            .and_then(|v| v.parse().ok())
+            .map(|m| (m, Instant::now()));
+    }
+    false
+}
+
+/// The member to hand `old_master`'s role to: the replica that holds the most
+/// (BUG-0305), first in the inventory among equals.
+///
+/// Not one that follows another replica of the pair, as the third member did
+/// after a planned failover by an older flintctl: its cursor counts in that
+/// replica's numbering, so nothing here can say how far it has got.
+fn handover_target(
+    pair: &[String],
+    old_master: &str,
+    tls: &Option<Arc<flint_tls::ClientConfig>>,
+) -> Option<String> {
+    freshest(
+        pair.iter()
+            .filter(|a| *a != old_master)
+            .filter(|a| {
+                let up = info_field(a, tls, "replica_of:");
+                !up.is_some_and(|up| up != old_master && pair.contains(&up))
+            })
+            .filter_map(|a| Some((a.clone(), replica_position(a, tls)?))),
+    )
+}
+
+fn freshest(members: impl Iterator<Item = (String, (u32, u64))>) -> Option<String> {
+    members
+        .reduce(|best, m| if m.1 > best.1 { m } else { best })
+        .map(|(a, _)| a)
+}
+
 /// The loss-critical failover core, shared by `upgrade` and `failover`:
 /// fence at an epoch above everything either member has seen, then DEMOTE
 /// the old master FIRST (it stops acking writes), DRAIN (its replica
@@ -8193,6 +8261,23 @@ fn controlled_failover(
     old_master: &str,
     new_master: &str,
 ) -> u32 {
+    // BEFORE ANYTHING IS DEMOTED: a target that is far behind would hold the
+    // pair without a master for as long as it takes to drain, and past the
+    // drain's deadline leave it with none.
+    let mut mark = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !has_caught_up(new_master, old_master, tls, &mut mark) {
+        if Instant::now() >= deadline {
+            die(&format!(
+                "{new_master} is not keeping up with {old_master} (at {}, the master was at {}), \
+                 and it is the furthest-on replica of the pair. Nothing was demoted; \
+                 {old_master} is still the master.",
+                info_field(new_master, tls, "last_applied:").unwrap_or_else(|| "?".into()),
+                mark.map_or_else(|| "?".into(), |(m, _)| m.to_string()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let next = pair
         .iter()
         .filter_map(|a| info_field(a, tls, "role_epoch:"))
@@ -8219,7 +8304,14 @@ fn controlled_failover(
     let floor = handover_drain_floor();
     loop {
         let lag = info_field(old_master, tls, "seq_lag:");
-        if lag.as_deref() == Some("0") && drain_start.elapsed() >= floor {
+        // THE TARGET'S OWN CURSOR, not only the master's view (BUG-0305):
+        // `seq_lag` is the freshest replica's, and on a pair of three that may
+        // be the member NOT being promoted. The master takes no writes now, so
+        // where it ends is fixed.
+        let ends = info_field(old_master, tls, "latest_seq:").and_then(|v| v.parse::<u64>().ok());
+        let at = replica_position(new_master, tls).map(|(_, at)| at);
+        let drained = matches!((at, ends), (Some(at), Some(ends)) if at >= ends);
+        if lag.as_deref() == Some("0") && drained && drain_start.elapsed() >= floor {
             break;
         }
         // Refreshed only while the old master ANSWERS: a master that died
@@ -8230,7 +8322,10 @@ fn controlled_failover(
         }
         if Instant::now() >= drain_deadline {
             hold.release();
-            panic!("replica never drained the demoted master {old_master}'s tail");
+            panic!(
+                "replica never drained the demoted master {old_master}'s tail: {new_master} is \
+                 at {at:?} and the master ends at {ends:?}"
+            );
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -8279,6 +8374,20 @@ fn controlled_failover(
                 &format!("promotion of {new_master} at (0,{}) failed", next + 1),
                 &other,
             )
+        }
+    }
+    // THE OTHER MEMBERS FOLLOW IT (BUG-0305). The controller tells them when
+    // the promotion is its own (BUG-0076), and nothing told them when it was
+    // this one: on a pair of three the third member went on following the
+    // demoted master. The old master is not told here, because it is restarted
+    // as a replica of the new one next. As in the controller, this moves an
+    // address and decides nothing, so a member that declines does not fail a
+    // promotion that has already happened.
+    for other in pair.iter().filter(|a| *a != old_master && *a != new_master) {
+        match call(other, tls, &["FLINTFOLLOW", new_master]) {
+            Ok(Value::Simple(_)) => eprintln!("  {other} now follows {new_master}"),
+            Ok(v) => eprintln!("  {other} declined to follow {new_master}: {v:?}"),
+            Err(e) => eprintln!("  {other} could not be told to follow {new_master}: {e}"),
         }
     }
     hold.release();
@@ -8566,13 +8675,9 @@ fn failover(inv: &Inventory, node: &str) {
     if info_field(node, &tls, "role:").as_deref() != Some("master") {
         panic!("{node} is not the live master of pair {pair_idx}; nothing to fail over");
     }
-    let new_master = pair
-        .iter()
-        .find(|a| *a != node && info_field(a, &tls, "role:").as_deref() == Some("replica"))
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!("pair {pair_idx} has no reachable replica to promote; add one first")
-        });
+    let new_master = handover_target(pair, node, &tls).unwrap_or_else(|| {
+        panic!("pair {pair_idx} has no reachable replica to promote; add one first")
+    });
     eprintln!("== failover: pair {pair_idx}, {node} -> {new_master}");
     let promoted = controlled_failover(inv, &tls, pair, node, &new_master);
     eprintln!("  {node} demoted + drained; {new_master} promoted at (0,{promoted})");
@@ -9305,11 +9410,17 @@ fn upgrade(inv: &Inventory, version_tag: Option<String>, soak_ms: u64, nodes_onl
             continue;
         }
         let t = now_ms();
-        let new_master = pair
-            .iter()
-            .find(|a| *a != old_master)
-            .expect("pair has an upgraded replica")
-            .clone();
+        let Some(new_master) = handover_target(pair, old_master, &tls) else {
+            eprintln!(
+                "== UPGRADE ABORTED at pair {i}: no replica answers, so {old_master} has nobody \
+                 to hand over to. It is still the master."
+            );
+            if let Some(r) = &roll {
+                roll_abort(r, 3)
+            } else {
+                std::process::exit(3)
+            };
+        };
         // The loss-critical demote->drain->promote core (shared with the
         // `failover` verb).
         let promoted = controlled_failover(inv, &tls, pair, old_master, &new_master);
@@ -10706,6 +10817,28 @@ mod cpfence_probe_tests {
     /// between an operator and an unreachable knob is this parse. A key that is
     /// silently dropped looks exactly like a key that had no effect, and the
     /// fleet it is set on is the one nobody can attach a debugger to.
+    /// BUG-0305: the member that holds the most, the inventory's order among
+    /// equals, and never a higher cursor from an older epoch.
+    #[test]
+    fn a_handover_goes_to_the_member_that_holds_the_most() {
+        let pick = |m: &[(&str, (u32, u64))]| {
+            super::freshest(m.iter().map(|(a, at)| (a.to_string(), *at)))
+        };
+        assert_eq!(
+            pick(&[("b", (1, 50)), ("c", (1, 100))]).as_deref(),
+            Some("c")
+        );
+        assert_eq!(
+            pick(&[("b", (1, 100)), ("c", (1, 100))]).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            pick(&[("b", (1, 900)), ("c", (2, 100))]).as_deref(),
+            Some("c")
+        );
+        assert_eq!(pick(&[]), None);
+    }
+
     #[test]
     fn node_env_parses_repeats_and_ignores_a_line_with_no_equals() {
         let dir = std::env::temp_dir().join(format!("flint-nodeenv-{}", std::process::id()));
